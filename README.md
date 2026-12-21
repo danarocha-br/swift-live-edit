@@ -1,32 +1,14 @@
 # Swift Live Edit
 
-A [Claude Code](https://claude.com/claude-code) plugin for macOS SwiftUI apps. Run `/swift-live-edit:run` in your project: the
-plugin builds a tagged **Debug** copy of your app outside your repository, launches it on a private copy of its data, and
-opens an inspector page next to it. Option-click a view in the real window, change a value by hand, and the app reloads
-(through [InjectionNext](https://github.com/johnno1962/InjectionNext)) while the edit is written into the right Swift
-file as a one-line change.
+**Click a view in your running Mac app, change its values, and the change is written into your Swift source.**
 
-The plugin's id is `swift-live-edit` (its commands are `/swift-live-edit:run`, `/swift-live-edit:stop`, `/swift-live-edit:rebuild`,
-`/swift-live-edit:uninstall`). This repository, `swift-live-edit`, is its marketplace. Full documentation of the panel, your
-data, Review/Undo/Done and uninstalling is in [`plugins/live-edit/README.md`](plugins/live-edit/README.md); the history
-of changes is in [`plugins/live-edit/CHANGELOG.md`](plugins/live-edit/CHANGELOG.md).
+A [Claude Code](https://claude.com/claude-code) plugin for macOS SwiftUI apps. It saves you the round of editing a
+number, rebuilding and clicking back to the screen you were on.
 
-**Upgrading from the older `live-edit` plugin:** stop it first (`/live-edit:stop`) and uninstall it with
-`claude plugin uninstall live-edit --keep-data`. Without `--keep-data`, Claude Code deletes that plugin's data folder, with its
-working copies of your app's data and their backups. Don't run `/live-edit:uninstall`: it removes the old plugin's data and offers to
-delete its safety copies. `/swift-live-edit:uninstall` later removes the kept working copies along with its own; run it with
-`--dry-run` to see them first. The first Swift Live Edit command then moves `~/Library/Application Support/live-edit/` (safety copies included) to `.../swift-live-edit/`. It moves nothing
-while the old helper or app is running, or when both folders hold files.
-
-## Requirements
-
-- **A Mac on Apple silicon with Xcode 26 or later.** It was built and tested on macOS 27 with Xcode 27; CI runs on a macOS 26
-  runner. Xcode 26 is the lowest that works: the runtime that goes into your app uses the macOS 26 SDK, and the generator's
-  tests need Swift 6.2.
-  - Font sizes in the panel need macOS 26 or later; on an older macOS the panel says so and shows no points.
-- **A SwiftUI macOS app** that builds in Xcode (`xcodebuild`) in the **Debug** configuration. Release builds, iOS and other
-  platforms are not supported.
-- **Claude Code**, with the plugin installed as below.
+1. Run `/swift-live-edit:run` in your app's project. It builds a tagged **Debug** copy of your app, launches it on a private
+   copy of its data, and opens an inspector page next to it.
+2. Option-click a view in the app. The panel lists the values it holds.
+3. Change one. The app reloads, and your Swift file gets a one-line edit, uncommitted.
 
 ## Install
 
@@ -37,41 +19,90 @@ In Claude Code:
 /plugin install swift-live-edit@swift-live-edit
 ```
 
-Then, in your app's project folder, run `/swift-live-edit:run`. With no `live-edit.json` there, it reads your Xcode project and
-your code, asks what it can't tell, shows what a run would do and the file, and writes it only on your yes. Read
-[which apps work, and which don't](plugins/live-edit/README.md#which-apps-work) before you try it.
+Then run `/swift-live-edit:run` in your app's folder. The first time, it:
 
-To remove it, run `/swift-live-edit:uninstall` first, then `/plugin uninstall swift-live-edit` (the other order leaves its files on
-disk).
+- reads your Xcode project and code, and asks what it can't tell;
+- shows what a run would do and the `live-edit.json` it would write, and writes it only on your yes;
+- asks before downloading [InjectionNext](#what-gets-downloaded), which does the reloading;
+- takes **several minutes**, to build its own tools and your app. Later runs set up in under a minute.
 
-## What gets downloaded: InjectionNext
+## What you can change
 
-Swift Live Edit reloads your edits with InjectionNext, an MIT-licensed tool by John Holdsworth. **It is not part of this
-repository.** On your first Run, Claude asks you in chat, naming the exact URL (the author's GitHub release page), the
-file size and the licence, and downloads it **only if you say yes**. The file is checked against a pinned size and
-sha256, unpacked into `~/Library/Application Support/swift-live-edit/InjectionNext/<version>/`, and run from there. The pinned
-version is 2.0.2RC6, a pre-release. If you say no, Swift Live Edit can't run. `/swift-live-edit:uninstall` removes it.
+- **Design tokens** (`Space.s4`, `.textMuted`): swap one for another of the same family.
+- **Numbers, frames and fonts:** type or drag. A hardcoded number shows the nearest tokens.
+- **Text:** edit a literal or a localized string in place.
+- **Where a value comes from:** each row says whether it's set on this line, by a shared constant, a style, a component
+  or a parent view, and how many places use it.
+- **Anything else:** **Ask Claude…** prepares a request you can edit before you send it.
 
-## The first Run takes a while
+Nothing is committed for you. The **Changes** tab lists every edit, with before and after images of the screens you had
+open. Undo a step, or choose **Done…** to have Claude commit exactly the files you tick.
 
-The first Run builds the generator from source and fetches swift-syntax, then sets up and builds your app's tagged copy:
-expect **several minutes** (about two minutes for the app's setup alone, on top of the generator build and your app's own
-first build). Later Runs take under a minute for setup.
+## Commands
 
-## Things to know before you try it
+| Command | What it does |
+| -- | -- |
+| `/swift-live-edit:run` | builds, launches and opens the inspector |
+| `/swift-live-edit:rebuild` | rebuilds and relaunches, for changes a reload can't apply |
+| `/swift-live-edit:stop` | closes the app and everything started with it; your edits stay |
+| `/swift-live-edit:uninstall` | removes what it made on your Mac, asking first about the safety copies of your data |
 
-- **Debug builds only.** The tagged copy is a Debug build of your app; it is never a Release build and nothing is shipped
-  from it.
-- **It edits your source and runs your tools.** Edits land in your real Swift files in your working tree (uncommitted; you
-  review, undo or commit them from the Review view). The plugin runs `xcodebuild` and `git` in your project.
-- **Some things are shared with your installed app.** The tagged copy uses the same bundle id, so the data copy does *not*
+## Will it work with your app?
+
+You need:
+
+- a Mac on Apple silicon with **Xcode 26 or later** (built and tested on macOS 27 with Xcode 27; CI runs on macOS 26).
+  Font sizes in the panel need macOS 26;
+- **Python 3.11 or later** as `python3` on your `PATH`. macOS's own `/usr/bin/python3` is older; `brew install python`
+  gets a newer one;
+- a **SwiftUI Mac app** built from an Xcode project, in the **Debug** configuration. Release builds, iOS and other
+  platforms aren't supported.
+
+Some apps are refused, such as document apps and menu bar apps with no window. When yours is, you're told why before
+anything is built. See [which apps work, and which don't](plugins/live-edit/README.md#which-apps-work).
+
+## Before you try it
+
+- **It edits your source and runs your tools.** Edits land in your working tree, and it runs `xcodebuild` and `git` in your
+  project.
+- **Some things are shared with your installed app.** The Debug copy has the same bundle id, so the data copy does *not*
   protect these: for an unsandboxed app, its settings (UserDefaults), the Keychain and granted permissions; for a sandboxed
   one, the Keychain, and it starts with default settings. Files your database points to are your real ones too.
-- **It keeps copies of your database,** and erasing data in your app doesn't erase them. Where they are and how to remove
-  them: [Your data](plugins/live-edit/README.md#your-data).
+- **It keeps copies of your database,** and erasing data in your app doesn't erase them. See
+  [Your data](plugins/live-edit/README.md#your-data) for where they are and how to remove them.
 - **One window** can be inspected: the app's only one, or the one you pick.
 
-## Layout
+## What gets downloaded
+
+Reloading uses [InjectionNext](https://github.com/johnno1962/InjectionNext), an MIT-licensed tool by John Holdsworth. **It
+is not part of this repository.** On your first run, Claude shows you the exact URL (the author's GitHub release page), the
+file size and the licence, and downloads it **only if you say yes**. The file is checked against a pinned size and sha256,
+then unpacked and run from `~/Library/Application Support/swift-live-edit/InjectionNext/<version>/`. The pinned version is
+2.0.2RC6, a pre-release. Without it, Swift Live Edit can't run.
+
+## Uninstall
+
+Run `/swift-live-edit:uninstall` first, then `/plugin uninstall swift-live-edit`. The other order leaves its files on your
+disk.
+
+<details>
+<summary><b>Upgrading from the older <code>live-edit</code> plugin</b></summary>
+
+1. Stop it with `/live-edit:stop`.
+2. Uninstall it with `claude plugin uninstall live-edit --keep-data`. **Without `--keep-data`, Claude Code deletes its data
+   folder, including its working copies of your app's data and their backups.**
+3. Don't run `/live-edit:uninstall`: it removes the old plugin's data and offers to delete its safety copies.
+
+The first Swift Live Edit command then moves `~/Library/Application Support/live-edit/`, safety copies included, to
+`.../swift-live-edit/`. It moves nothing while the old helper or app is running, or when both folders hold files.
+`/swift-live-edit:uninstall` later removes the kept working copies too; run it with `--dry-run` to see them first.
+
+</details>
+
+## More
+
+- [The full guide](plugins/live-edit/README.md): the panel, your data, Review, Undo and Done.
+- [What changed](plugins/live-edit/CHANGELOG.md) in each release.
 
 | Path | What |
 | -- | -- |
@@ -79,7 +110,7 @@ first build). Later Runs take under a minute for setup.
 | `tests/` | the Python suite (`python -m unittest discover -s tests -t .`) and test fixtures |
 | `plugins/live-edit/generator/` | the Swift generator package (`swift test`) |
 | `docs/adr/` | architecture decision records |
-| `PRODUCT.md`, `DESIGN.md`, `CONTEXT.md` | what it is for, how the panel looks, the project's terms |
+| `PRODUCT.md`, `DESIGN.md`, `CONTEXT.md` | what it's for, how the panel looks, the project's terms |
 
 ## Licence
 
