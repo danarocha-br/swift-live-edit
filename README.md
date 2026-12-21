@@ -83,6 +83,9 @@ anything is built. See [which apps work, and which don't](plugins/live-edit/READ
 - **It keeps copies of your database,** and erasing data in your app doesn't erase them. See
   [Your data](plugins/live-edit/README.md#your-data) for where they are and how to remove them.
 - **One window** can be inspected: the app's only one, or the one you pick.
+- **Its hooks run in every Claude Code session.** They run when a session starts, when you send a
+  message, before Claude edits a file and when Claude finishes. Apart from refusing an edit to its own copy of your code, they
+  change nothing you'd see outside your app's session. See [what each one does](plugins/live-edit/README.md#what-runs-in-your-claude-sessions).
 
 ## What gets downloaded
 
@@ -91,6 +94,9 @@ is not part of this repository.** On your first run, Claude shows you the exact 
 file size and the licence, and downloads it **only if you say yes**. The file is checked against a pinned size and sha256,
 then unpacked and run from `~/Library/Application Support/swift-live-edit/InjectionNext/<version>/`. The pinned version is
 2.0.2RC6, a pre-release. Without it, Swift Live Edit can't run.
+
+The first run also downloads swift-syntax (Apple's Swift parsing library) and builds the code
+reader with it. This needs the network and takes about five minutes; later runs reuse the build.
 
 ## Uninstall
 

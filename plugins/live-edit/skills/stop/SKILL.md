@@ -5,7 +5,7 @@ description: Stop Swift Live Edit - close the app, InjectionNext, SourceKit-LSP 
 
 # Swift Live Edit: stop
 
-Run `"${CLAUDE_PLUGIN_ROOT}/scripts/stop" --data "${CLAUDE_PLUGIN_DATA}"` with a 20-minute timeout. It first lets the
+Run `"${CLAUDE_PLUGIN_ROOT}/scripts/stop" --data "${CLAUDE_PLUGIN_DATA}"` with a 10-minute timeout. It first lets the
 helper write any edit still on its way, then quits the app by its quit event (the app may show its own dialog; the script
 waits up to 30 seconds), then closes InjectionNext, SourceKit-LSP and the helper. It never forces the app closed unless the
 user says yes in chat.

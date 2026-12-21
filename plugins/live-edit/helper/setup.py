@@ -45,7 +45,9 @@ class Run:
             out = fn(*a, **k)
             entry["ok"] = True
             if isinstance(out, dict):
-                entry.update({k2: v for k2, v in out.items() if k2 != "process"})
+                # Objects in the app record stay out of the printed row: the process, and the watch on what it opens, whose
+                # findings are the "check after launch" step's.
+                entry.update({k2: v for k2, v in out.items() if k2 not in ("process", "watch")})
             return out
         except Refusal as r:
             entry.update(ok=False, refusal=r.as_json())

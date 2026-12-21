@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.15.1 (21 Dec 2026)
+
+Small things from the 0.15.0 test.
+
+- `start` and `rebuild` no longer print an internal Python object in a `watch` field. What the check after launch saw is in
+  its own step, as before.
+- The stop and uninstall skills ask for a 10-minute command timeout, the longest there is, not 20.
+- The README says what the plugin's hooks do in your Claude sessions, and that the first run downloads and builds
+  swift-syntax.
+
 ## 0.15.0 (20 Dec 2026)
 
 Release 10b of slice 10 (onboarding): `/swift-live-edit:run` on an ordinary SwiftUI Mac app that nobody prepared works out

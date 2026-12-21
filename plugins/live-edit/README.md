@@ -9,7 +9,7 @@ and it reloads through InjectionNext while the edit is written into the right Sw
 What the plugin needs to know about your app is in `live-edit.json` at the project's root; with none there, `run` works
 one out.
 
-Status: 0.15.0 (20 Dec 2026): v1 (the core loop, Claude turns, the data copy, stop and uninstall, the full Design panel,
+Status: 0.15.1 (21 Dec 2026): v1 (the core loop, Claude turns, the data copy, stop and uninstall, the full Design panel,
 and Review, Undo and Done), the property set of each kind of view, with where each value comes from, written in place,
 the floating-card look of the panel, the "In the app" tile (pictures off by default), and ordinary SwiftUI apps run from a
 short config on a private home folder, which `/swift-live-edit:run` works out and writes after your yes. See `CHANGELOG.md`; the
@@ -25,7 +25,10 @@ With no `live-edit.json` in the folder, `/swift-live-edit:run` reads your Xcode 
 3. Writes the file only on your yes. It stays uncommitted: commit it yourself if you want to keep it with the project.
 
 Working it out never opens your app's data and writes nothing in your folder. When the app can't run, it says why and what
-to change, and writes nothing. The first time, it may build Swift Live Edit's own code reader, which takes a few minutes.
+to change, and writes nothing.
+
+The first run downloads swift-syntax (Apple's Swift parsing library) and builds Swift Live Edit's own code reader with it. This needs
+the network and takes about five minutes, with little sign of progress; later runs reuse the build.
 
 When a later `/swift-live-edit:run` is refused because the file no longer matches your code (a renamed window, scheme or project,
 or a moved line), Claude shows what would change and asks "Update `live-edit.json` like this and start again?" Nothing
@@ -34,6 +37,24 @@ changes without your yes. Not every failed start can be repaired this way.
 A file written by hand still works. Some hand-written files have `dataRedirect` entries: lines that Swift Live Edit changes in its
 own copy of your code so the app opens the copy of your data. An app with them stays on them: `run` never removes one or
 moves the app to a private home folder. A repair can update the line an entry points at.
+
+## What runs in your Claude sessions
+
+While the plugin is enabled, its hooks run in **every** Claude Code session, not only in your app's folder:
+
+- **When a session starts** (`SessionStart`): in your app's folder, with Swift Live Edit running, it tells Claude how requests from
+  the inspector page arrive, and gives Swift Live Edit what it needs to send them to that session.
+- **When you send a message** (`UserPromptSubmit`): in the session that opened the inspector, it can add which view is
+  selected, that the page has closed, or a request the page couldn't send, and it holds the app's reload of files changed
+  while Claude works.
+- **Before Claude edits a file** (`PreToolUse` on Edit, Write, MultiEdit and NotebookEdit): it refuses an edit to Swift Live Edit's
+  tagged copy of your code and names the real file.
+- **When Claude finishes** (`Stop`, and `StopFailure` when a turn ends in an error): in the session that opened the
+  inspector, it reloads the held files, which can take up to three minutes, and after a compile error it can ask Claude for
+  one more try.
+
+Apart from that refusal, which works in any session, they change nothing you'd see in other sessions. While Swift Live Edit is
+running, its log notes their folder, session id and similar details, but not your prompts or Claude's replies.
 
 ## Which apps work
 

@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Swift Live Edit: uninstall
 
-Every command below runs as `"${CLAUDE_PLUGIN_ROOT}/scripts/uninstall" --data "${CLAUDE_PLUGIN_DATA}" …`, with a 20-minute
+Every command below runs as `"${CLAUDE_PLUGIN_ROOT}/scripts/uninstall" --data "${CLAUDE_PLUGIN_DATA}" …`, with a 10-minute
 timeout. Never pass an answer the user did not give.
 
 If the user asked for a dry run (`/swift-live-edit:uninstall --dry-run`), run it with `--dry-run` only, show the list it prints
