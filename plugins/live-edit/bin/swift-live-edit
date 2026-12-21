@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Swift Live Edit launcher: status | start [--force] | ticket [--chat] | rebuild [--force] | onboard [--candidate].
+
+`ticket` prints a one-use link to the inspector page: valid 120 s for `preview_start`, or 10 minutes with `--chat`, for a
+link shown in chat for the user to click (decision G7).
+
+`status` also says whether this folder has a `live-edit.json`, and where it goes (plan 10 step 11). `start` marks an answer
+a repair could fix (`repair`) and a run with no data file (`noDataFile`), for `/swift-live-edit:run`.
+
+`onboard` prints the `live-edit.json` this folder's app needs and what a run with it would do, or why it can't run (plan 10
+step 9). With `--candidate` it reads a config on stdin and answers for that one. It needs no helper, starts nothing and
+writes nothing in the folder.
+
+It never stops the app, never runs a gate, never installs anything and never touches real data. Every value goes to other
+programs as separate argv items. `--data <plugin data folder>` is required: `${CLAUDE_PLUGIN_DATA}` is not exported to
+`bin` executables, so the skill text passes it.
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if sys.version_info < (3, 11):
+    print(json.dumps({"ok": False, "id": "python-too-old",
+                      "sentence": f"Swift Live Edit needs Python 3.11 or later; this is {sys.version.split()[0]}."}))
+    sys.exit(1)
+
+PLUGIN = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN))
+
+from helper import migrate, pins  # noqa: E402
+from helper.ledger import ensure_state_folders  # noqa: E402
+from helper.paths import Paths  # noqa: E402
+from helper.protocol import CTL_PROTOCOL  # noqa: E402
+from helper.reasons import HELPER_OUTDATED, mark_repair  # noqa: E402
+
+
+def data_arg(argv):
+    if "--data" in argv:
+        i = argv.index("--data")
+        if i + 1 < len(argv) and argv[i + 1]:
+            return argv[i + 1]
+    return None
+
+
+def ctl(paths: Paths, msg: dict, timeout: float = 5.0) -> dict | None:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(paths.ctl_sock))
+    except OSError:
+        return None
+    try:
+        s.sendall((json.dumps(msg) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        reply = json.loads(buf or b"{}")
+    except (OSError, ValueError):  # a timeout, a dropped socket or a reply that isn't JSON: no answer
+        return None
+    finally:
+        s.close()
+    return reply if isinstance(reply, dict) else None
+
+
+START_WAIT_S = 15.0
+
+
+def start_helper(paths: Paths, data: str) -> dict:
+    status = ctl(paths, {"type": "status"})
+    if status:
+        return {"started": False, "status": status}
+    ensure_state_folders(paths)
+    log = open(paths.state / "helper.log", "a")
+    subprocess.Popen([sys.executable, "-I", str(PLUGIN / "helper" / "daemon.py"), "--data", data], stdout=log,
+                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, cwd="/")
+    # 15 s: under load the helper took 5.4 s to answer, past the old 5 s wait (#35 Q9).
+    end = time.monotonic() + START_WAIT_S
+    while time.monotonic() < end:
+        if ctl(paths, {"type": "status"}):
+            return {"started": True}
+        time.sleep(0.05)
+    return {"started": False, "error": "the helper didn't start; see " + str(paths.state / "helper.log")}
+
+
+def outdated_refusal(status: dict) -> dict | None:
+    """The refusal when the running helper is older than this launcher (a plugin update leaves the running helper in place):
+    `start`, `rebuild` and `ticket` are never sent to it, since it would run the old setup and serve the old page, whose
+    Rebuild forces the app closed (helper/protocol.py). `status` is that helper's own answer; None when it's current."""
+    have = status.get("protocol", 0)
+    if isinstance(have, int) and not isinstance(have, bool) and have >= CTL_PROTOCOL:
+        return None
+    return {"ok": False, "id": "helper-outdated", "sentence": HELPER_OUTDATED,
+            "helper": {"pid": status.get("pid"), "protocol": have, "needs": CTL_PROTOCOL}}
+
+
+def session_env() -> dict:
+    """The Claude session this command runs in, from its own Bash environment (decision E7): it pins the session that opened
+    the inspector. Sent only to the helper's 0600 control socket; never printed."""
+    names = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN")
+    env = {n: os.environ[n] for n in names if os.environ.get(n)}
+    if env:
+        env["cwd"] = os.getcwd()
+    return env
+
+
+def worktree_of(cwd: str) -> str:
+    r = subprocess.run(["/usr/bin/git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() or cwd
+
+
+def main(argv) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print("usage: swift-live-edit status|start|ticket|rebuild|onboard --data <plugin data folder>")
+        return 0
+    data = data_arg(argv)
+    if data is None:
+        print(json.dumps({"ok": False, "id": "no-data-folder", "sentence": "Swift Live Edit needs --data <plugin data folder>."}))
+        return 2
+    paths = Paths.default(data)
+    try:
+        moved = migrate.run(paths)
+    except (migrate.Refused, OSError) as e:
+        print(json.dumps({"ok": False, "id": "migration", "sentence": str(e)}))
+        return 1
+    if moved:
+        print(f"Swift Live Edit {moved}", file=sys.stderr)
+    verb = argv[0]
+    if verb == "onboard":
+        from helper import onboard  # noqa: PLC0415
+        candidate = sys.stdin.buffer.read() if "--candidate" in argv else None
+        out = onboard.propose(worktree_of(os.getcwd()), candidate, paths=paths)
+        print(json.dumps(out))
+        return 0 if out["ok"] else 1
+    if verb == "status":
+        out = ctl(paths, {"type": "status"}) or {"ok": True, "helper": "not running"}
+        config = Path(worktree_of(os.getcwd())) / "live-edit.json"
+        out["config"] = {"path": str(config), "exists": config.is_file()}
+        out["pin"] = pins.status(paths)
+        out["otherInjection"] = [p for p in pins.running_injection(paths) if not p["ours"]]
+        print(json.dumps(out))
+        return 0
+    if verb in ("start", "rebuild"):
+        started = start_helper(paths, data)
+        if started.get("error"):
+            print(json.dumps({"ok": False, **started}))
+            return 1
+        # A helper started just now is this version's; one already running answered the status `start_helper` asked for.
+        status = started.get("status")
+        if status is not None:
+            if status.get("ok") is not True:
+                print(json.dumps({"ok": False, "error": "no answer from the helper"}))
+                return 1
+            refusal = outdated_refusal(status)
+            if refusal:
+                print(json.dumps(refusal))
+                return 1
+        # `--force` only after the user's yes in chat to `app-didnt-close`'s question: the running app gets TERM.
+        reply = ctl(paths, {"type": "run" if verb == "start" else "rebuild", "worktree": worktree_of(os.getcwd()),
+                            "session": session_env(), "force": "--force" in argv}, timeout=1800)
+        print(json.dumps(mark_repair(reply) if reply else {"ok": False, "error": "no answer from the helper"}))
+        return 0 if reply and reply.get("ok") else 1
+    if verb == "ticket":
+        status = ctl(paths, {"type": "status"})
+        if status is None:
+            print(json.dumps({"ok": False, "error": "the helper isn't running; run /swift-live-edit:run"}))
+            return 1
+        refusal = outdated_refusal(status) if status.get("ok") is True else None
+        if refusal:
+            print(json.dumps(refusal))
+            return 1
+        reply = ctl(paths, {"type": "ticket", "session": session_env(), "chat": "--chat" in argv})
+        if reply is None:
+            print(json.dumps({"ok": False, "error": "the helper isn't running; run /swift-live-edit:run"}))
+            return 1
+        print(json.dumps(reply))
+        return 0
+    print(json.dumps({"ok": False, "id": "unknown-command", "sentence": f"Swift Live Edit: unknown command {verb!r}"}))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

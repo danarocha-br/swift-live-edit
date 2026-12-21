@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""`/swift-live-edit:stop` (spec 1.7, plan 4 step 1). Closes, in order, the app by its quit event, InjectionNext, SourceKit-LSP and
+the helper. Forces the app closed (TERM, never SIGKILL) only after the user said yes in chat (decision G12).
+
+It lives outside `bin/` on purpose: `stop` is not a `bin/swift-live-edit` subcommand, so a call by Claude goes through the session's
+normal permissions (spec 1.7).
+
+Usage: stop --data <plugin data folder> [--yes] [--force]
+  --yes      the user answered yes to the question about an unwritten edit; the edit is given up.
+  --force    the user answered yes to the question about an app that didn't close: TERM it (never SIGKILL).
+Prints one JSON object: `line` is the one chat line; `ask` + `question` when it needs the user's answer first.
+"""
+import json
+import socket
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from helper import appctl, injection, migrate  # noqa: E402
+from helper.paths import Paths  # noqa: E402
+
+TIMEOUT = 20 * 60  # a build or safety copy in progress is waited for (stop.SETUP_WAIT_S), then up to 30 s for the app
+
+
+def main(argv: list[str]) -> int:
+    if "--data" not in argv or argv.index("--data") + 1 >= len(argv):
+        print("usage: stop --data <plugin data folder> [--yes]", file=sys.stderr)
+        return 2
+    paths = Paths.default(argv[argv.index("--data") + 1])
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(TIMEOUT)
+    try:
+        s.connect(str(paths.ctl_sock))
+    except OSError:
+        return no_helper(paths)
+    msg = {"type": "stop", "yes": "--yes" in argv, "force": "--force" in argv}
+    s.sendall((json.dumps(msg) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    reply = json.loads(buf or b"{}")
+    if reply.get("ok"):
+        # The helper exits 0.3 s after its reply: return only once it is gone, so a `run` right after doesn't reach it.
+        import time  # noqa: PLC0415
+        end = time.time() + 10
+        while time.time() < end and paths.ctl_sock.exists():
+            time.sleep(0.1)
+        reply = checked(paths, reply)
+    print(json.dumps(reply))
+    return 0 if reply.get("ok") or reply.get("ask") else 1
+
+
+OLD_RUNNING = ("The old live-edit is still running. Run `/live-edit:stop` with the old plugin, or quit your app and wait for its "
+               "helper to exit.")
+
+
+def checked(paths: Paths, reply: dict) -> dict:
+    """A helper's "Stopped." is only about itself: not the whole truth while the old plugin still runs."""
+    if not migrate.old_in_use(paths):
+        return reply
+    return {**reply, "ok": False, "refused": True, "line": f"Swift Live Edit stopped. {OLD_RUNNING}"}
+
+
+def no_helper(paths: Paths) -> int:
+    """No helper: nothing can send the app its quit event. A pinned InjectionNext with no app is still stopped by pid."""
+    rec = appctl.running(paths)
+    if rec is not None:
+        print(json.dumps({"ok": False, "refused": True, "line": "The app is still open and Swift Live Edit's helper isn't running, "
+                          "so nothing was stopped. Close the app yourself, then run `/swift-live-edit:stop` again."}))
+        return 1
+    if migrate.old_in_use(paths):
+        print(json.dumps({"ok": False, "refused": True, "line": f"Nothing was stopped. {OLD_RUNNING}"}))
+        return 1
+    out = injection.stop(paths, app_running=False)
+    print(json.dumps({"ok": True, "line": "Stopped.", "helper": "not running", "injection": out}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

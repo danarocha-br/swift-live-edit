@@ -1,0 +1,7 @@
+{
+  "name": "swift-live-edit",
+  "version": "0.15.0",
+  "description": "Click a view in a running macOS SwiftUI Debug app, change its values by hand, see it reload, and the edit lands in the right Swift file.",
+  "author": { "name": "Dana Rocha" },
+  "license": "MIT"
+}

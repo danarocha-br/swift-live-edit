@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python suite
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11" # the plugin's floor
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          python --version
+      - run: python -m unittest discover -s tests -t .
+
+  swift:
+    name: swift test (generator)
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: plugins/live-edit/generator
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache swift-syntax's build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: plugins/live-edit/generator/.build
+          key: swift-${{ runner.os }}-${{ hashFiles('plugins/live-edit/generator/Package.swift', 'plugins/live-edit/generator/Package.resolved') }}
+      - name: Toolchain
+        run: swift --version
+      - run: swift test

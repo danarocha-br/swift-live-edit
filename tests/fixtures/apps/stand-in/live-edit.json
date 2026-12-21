@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "project": "StandIn.xcodeproj",
+  "scheme": "StandIn",
+  "entryPoints": [
+    {
+      "template": "dataRedirect",
+      "file": "StandIn/DatabaseFile.swift",
+      "anchor": "    var url: URL {",
+      "args": {
+        "case": "real",
+        "fileName": "rawValue"
+      }
+    }
+  ],
+  "data": {
+    "folder": "live-edit-stand-in",
+    "file": "stand-in.sqlite",
+    "lock": "stand-in.lock",
+    "backups": "Backups"
+  }
+}

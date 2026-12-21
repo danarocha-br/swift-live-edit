@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""`/swift-live-edit:uninstall` (spec 3.8; plan 4 step 3). Removes everything Swift Live Edit made, in seven steps, and can resume.
+
+It lives outside `bin/` on purpose: not pre-approved, so a call by Claude goes through the session's normal permissions.
+
+Usage:
+  uninstall --data <plugin data folder> --list-safety      list the safety copies (app, source, date, size); changes nothing
+  uninstall --data <plugin data folder> --dry-run          print what each step would delete, with sizes; changes nothing
+  uninstall --data <plugin data folder> [--answer delete|keep] [--yes]
+      --answer   the user's own word about the safety copies, passed on by the skill. Needed only when safety copies exist;
+                 without it nothing is deleted. Never stored.
+      --yes      the user answered yes to `stop`'s question about an unwritten edit.
+      --force    the user answered yes to `stop`'s question about an app that didn't close (TERM, never SIGKILL; G12).
+Dev only (LIVE_EDIT_DEV=1): --domain <scratch defaults domain> (rule 21), --pause-after <step> (a test kills it there).
+"""
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from helper import appctl, injection, migrate, pins  # noqa: E402
+from helper.paths import Paths  # noqa: E402
+from helper.uninstall import Uninstall  # noqa: E402
+
+
+def arg(argv, name):
+    if name in argv and argv.index(name) + 1 < len(argv):
+        return argv[argv.index(name) + 1]
+    return None
+
+
+def stop_fn(paths: Paths, yes: bool, force: bool = False):
+    def run() -> dict:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(20 * 60)
+        try:
+            s.connect(str(paths.ctl_sock))
+        except OSError:
+            if appctl.running(paths) is not None:
+                return {"ok": False, "line": "The app is still open and Swift Live Edit's helper isn't running. Close the app "
+                                             "yourself, then run `/swift-live-edit:uninstall` again."}
+            return {"ok": True, "helper": "not running", "injection": injection.stop(paths, app_running=False)}
+        s.sendall((json.dumps({"type": "stop", "yes": yes, "force": force, "why": "uninstall"}) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        out = json.loads(buf or b"{}")
+        if out.get("ok"):
+            # The helper exits 0.3 s after its reply; wait for it, so nothing of it is left when state/ goes.
+            import time  # noqa: PLC0415
+            end = time.time() + 10
+            while time.time() < end and paths.ctl_sock.exists():
+                time.sleep(0.1)
+        return out
+    return run
+
+
+def main(argv: list[str]) -> int:
+    data = arg(argv, "--data")
+    if not data:
+        print(__doc__, file=sys.stderr)
+        return 2
+    dev = os.environ.get("LIVE_EDIT_DEV") == "1"
+    domain = arg(argv, "--domain")
+    pause = arg(argv, "--pause-after")
+    if (domain or pause) and not dev:
+        print(json.dumps({"ok": False, "error": "--domain and --pause-after are for tests only"}))
+        return 2
+    paths = Paths.default(data)
+    try:
+        if "--dry-run" in argv and migrate.old_root(paths).exists():
+            raise migrate.Refused("The old `live-edit` folder hasn't moved yet, and a dry run changes nothing. Run "
+                                  "`/swift-live-edit:run` once, or uninstall without the dry run.")
+        migrate.run(paths)
+    except (migrate.Refused, OSError) as e:
+        print(json.dumps({"ok": False, "line": str(e)}))
+        return 1
+    u = Uninstall(paths, domain or pins.DOMAIN, stop_fn(paths, "--yes" in argv, "--force" in argv), dry_run="--dry-run" in argv,
+                  pause_after=int(pause) if pause else None)
+    if "--list-safety" in argv:
+        print(json.dumps({"ok": True, "safety": u.safety_copies()}))
+        return 0
+    out = u.run(arg(argv, "--answer"))
+    print(json.dumps(out, default=str))
+    return 0 if out.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

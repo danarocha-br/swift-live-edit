@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Swift Live Edit</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <div class="bar" role="toolbar" aria-label="Status">
+      <button id="chipApp" class="cell" type="button" aria-expanded="false" aria-controls="drawer">
+        <span class="dot" aria-hidden="true"></span><span id="status">Starting…</span>
+      </button>
+      <button id="chipData" class="cell" type="button" aria-expanded="false" aria-controls="drawer">
+        <span class="cell-k sr">Data</span><span id="chipDataText">…</span>
+      </button>
+      <button id="chipClaude" class="cell" type="button" aria-expanded="false" aria-controls="drawer">
+        <span class="cell-k keep">Claude</span><span id="chipClaudeText">…</span>
+      </button>
+      <button id="chipRev" class="cell rev" type="button" aria-controls="tabChanges">
+        <span class="cell-k keep">Rev</span><span id="chipRevText">0</span>
+      </button>
+    </div>
+    <div id="drawer" class="drawer" hidden>
+      <div id="drawApp" class="drawpart" hidden>
+        <div id="tokenLine" class="small muted"></div>
+        <div class="row"><button id="show" type="button" hidden>Show the app's window</button></div>
+      </div>
+      <div id="drawData" class="drawpart" hidden>
+        <div id="dataLine" class="small"></div>
+      </div>
+      <div id="drawClaude" class="drawpart" hidden>
+        <div id="sessionLine" class="small"></div>
+      </div>
+    </div>
+    <section id="notices" class="notices" aria-label="Notices" hidden></section>
+    <div class="cardtop">
+    <nav class="tabs" role="tablist" aria-label="Panel">
+      <button id="tabBtnInspect" class="tab" role="tab" type="button" aria-selected="true" aria-controls="tabInspect">Inspect</button>
+      <button id="tabBtnLayers" class="tab" role="tab" type="button" aria-selected="false" aria-controls="tabLayers">Layers</button>
+      <button id="tabBtnChanges" class="tab" role="tab" type="button" aria-selected="false" aria-controls="tabChanges">Changes <span id="changesCount" class="count" hidden></span></button>
+    </nav>
+    </div>
+  </header>
+
+  <main class="work">
+    <section id="tabLayers" class="pane layers-pane" role="tabpanel" aria-labelledby="tabBtnLayers" hidden>
+      <h2 class="pane-h">Layers</h2>
+      <div id="layers" class="tree" role="tree" aria-label="Layers"></div>
+    </section>
+
+    <section id="tabInspect" class="pane" role="tabpanel" aria-labelledby="tabBtnInspect">
+      <div id="selection" class="selhead hero">
+        <p id="otherWin" class="bad small" hidden></p>
+        <p id="eyebrow" class="eyebrow" hidden>Selected</p>
+        <div id="detail" class="selname muted">⌥-click a view in the app.</div>
+        <div class="selrow">
+          <ol id="crumbs" class="crumbs" aria-label="Where the view is"></ol>
+          <div class="acts">
+            <div class="walk" role="group" aria-label="Walk the views">
+              <button id="up" class="icon-btn" type="button" title="Parent (⌥↑)" aria-label="Parent (⌥↑)"></button>
+              <button id="down" class="icon-btn" type="button" title="Back down, or into a component (⌥↓)" aria-label="Back down, or into a component (⌥↓)"></button><!-- final (round 10) -->
+            </div>
+            <button id="detailsBtn" class="icon-btn" type="button" title="Details" aria-label="Details" aria-expanded="false" aria-controls="selMoreBody" hidden></button>
+          </div>
+        </div>
+        <button id="selFile" class="selfile" type="button" hidden></button>
+      </div>
+      <!-- plan 8 step 17: the In the app tile; its title and tooltip are final (round 8) -->
+      <section id="appTile" class="tile fold apptile" hidden>
+        <button id="appTileHead" class="fold-head" type="button" aria-expanded="true" aria-controls="appTileBody"><svg class="ico disc" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg><span class="fold-title">In the app</span><span id="appSize" class="fold-sum"></span></button>
+        <div id="appTileBody" class="fold-body">
+          <button id="appPic" class="apppic" type="button" title="Take the picture again" aria-label="Take the picture again" aria-describedby="appDesc"><span id="appCrop" class="appcrop" hidden><span id="appOutline" class="appoutline" hidden></span></span></button>
+          <span id="appDesc" class="sr"></span>
+          <p id="appNote" class="small muted appnote" hidden></p>
+        </div>
+      </section>
+      <section id="selMore" class="tile fold" hidden>
+        <button id="selMoreHead" class="fold-head" type="button" aria-expanded="false" aria-controls="selMoreBody"><svg class="ico disc" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg><span class="fold-title">Details</span><span id="walkCount" class="fold-sum"></span></button>
+        <div id="selMoreBody" class="fold-body" hidden>
+          <div id="selGrid"></div>
+          <pre id="values" class="small muted"></pre>
+        </div>
+      </section>
+      <div id="fields" class="fields muted small">Nothing selected.</div>
+    </section>
+
+    <section id="tabChanges" class="pane" role="tabpanel" aria-labelledby="tabBtnChanges" hidden>
+      <div id="review" class="changes">
+        <!-- Slice 8 step 6 (#22): the hero, the Before/After pairs, a folding tile per file, the outside files, the Write log. -->
+        <div id="changesHero" class="hero chero">
+          <div class="chero-text">
+            <p class="eyebrow">This session</p>
+            <h2 id="changesTitle" class="vhead" hidden></h2>
+            <p id="changesCounts" class="ccounts" hidden><span id="stepCount"></span><span id="addCount" class="add"></span><span id="delCount" class="del"></span></p>
+            <p id="reviewEmpty" class="selname empty-sel" hidden>No changes yet. Your edits and Claude's changes show up here, file by file, before anything is committed.</p><!-- final (round 10) -->
+            <p id="undoWhy" class="small muted"></p>
+          </div>
+          <button id="undoBtn" class="undo" type="button" hidden><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5 3 6l2.5 2.5M3 6h6a4 4 0 0 1 0 8H6"/></svg><span>Undo last step</span></button>
+        </div>
+        <div id="reviewScreens" class="screens"></div>
+        <p id="reviewNotOnView" class="pnote" hidden></p>
+        <div id="reviewFiles" class="revlist"></div>
+        <div id="reviewDrift" class="drift"></div>
+        <p id="reviewNote" class="small muted"></p>
+        <section id="activity" class="tile fold logtile">
+          <button id="activityHead" class="fold-head" type="button" aria-expanded="false" aria-controls="landed"><svg class="ico disc" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg><span class="fold-title">Write log</span></button>
+          <div id="landed" class="fold-body small log" hidden></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slice 8 step 8 (#23): the dock. One card: slim status lines, then on Changes the Commit pill (or frame 15's sheet in
+       the field's place), then the request field, one line until it's used. -->
+  <footer id="askBox" class="composer" aria-label="Ask Claude">
+    <div class="dock">
+      <div id="turnLine" class="turn slim small" hidden><span class="spinner" aria-hidden="true"></span><span id="turnText"></span> <button id="reloadNow" type="button" hidden>Reload now</button></div>
+      <div id="askState" class="slim small" role="status" hidden></div>
+      <div id="askCopy" class="slim" hidden><pre id="askCopyText" class="small copybox"></pre><div class="row"><button id="askCopyBtn" type="button">Copy request</button></div></div>
+      <div id="commitDock" class="commit" hidden>
+        <p id="doneLine" class="slim small" role="status" hidden></p>
+        <div id="doneCopy" class="slim" hidden><p id="doneCopyNote" class="small bad"></p><pre id="doneCopyText" class="small copybox"></pre><div class="row"><button id="doneCopyBtn" type="button">Copy request</button></div></div>
+        <button id="doneBtn" class="primary pill" type="button">Commit…</button>
+        <div id="doneBox" class="sheet" role="group" aria-labelledby="doneBranch" hidden>
+          <div class="sheet-head">
+            <p id="doneBranch" class="dchip"><span class="gbox"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2a1.5 1.5 0 1 1 0 3 1.5 1.5 0 1 1 0-3ZM4.5 11a1.5 1.5 0 1 1 0 3 1.5 1.5 0 1 1 0-3ZM11.5 4.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 1 1 0-3ZM4.5 5v6M11.5 7.5c0 2.5-3 2.5-7 3.5"/></svg></span><span id="doneBranchText"></span></p>
+            <button id="doneX" class="xbtn" type="button" aria-label="Not now"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+          </div>
+          <p id="doneWhy" class="sheet-note"></p>
+          <div id="doneFiles" class="dfiles"></div>
+          <p id="doneNote" class="small sheet-note"></p>
+          <div class="sheet-btns"><button id="doneClose" type="button">Not now</button><button id="doneCommit" class="primary" type="button">Commit</button></div>
+        </div>
+      </div>
+      <div id="compose" class="compose">
+        <div id="askSel" class="dchip about"></div>
+        <div class="fieldrow">
+          <label class="sr" for="askText">Ask Claude</label>
+          <textarea id="askText" rows="1" spellcheck="true" placeholder="What should Claude change?"></textarea>
+          <button id="askSend" class="primary send" type="button" aria-label="Send" aria-keyshortcuts="Meta+Enter"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9M4 7.5l4-4 4 4"/></svg></button>
+        </div>
+        <div class="compose-foot">
+          <span id="askTo" class="small muted"></span>
+          <kbd class="keys">⌘↩</kbd>
+        </div>
+      </div>
+    </div>
+  </footer>
+</div>
+<div id="live" class="sr" aria-live="polite"></div>
+<div id="toast" class="toast" aria-hidden="true" hidden></div>
+<script src="/page.js"></script>
+</body>
+</html>

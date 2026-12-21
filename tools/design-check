@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Slice 8 step 13: every custom property in `plugins/live-edit/page/page.css` is in DESIGN.md with its values.
+
+  tools/design-check            # prints the problems and exits 1, or "ok" and exits 0
+
+DESIGN.md's token tables have one row per property: | `--name` | `light value` | `dark value` or "same" | where |.
+A property may be declared more than once (the dark theme's override, or a media query's); the first value is the light one
+and each other value must be in the dark cell, in backticks. "same" is only right when nothing else declares it.
+
+It also fails on a row for a property the CSS no longer has, and on a front-matter colour or radius whose value differs from
+the CSS's light value. `tests/helper/test_design_md.py` runs it with the suite.
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CSS_PATH = ROOT / "plugins/live-edit/page/page.css"
+MD_PATH = ROOT / "DESIGN.md"
+
+
+def norm(v: str) -> str:
+    return re.sub(r"\s+", " ", v.strip())
+
+
+def declarations(css: str) -> dict[str, list[str]]:
+    """Every `--name: value;` in the file, in order, each distinct value once (the first is the light :root's)."""
+    out: dict[str, list[str]] = {}
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)  # a comment can say "--tile: …" without declaring it
+    for m in re.finditer(r"(?<![\w-])--([\w-]+)\s*:\s*([^;}]+)[;}]", css):
+        vals = out.setdefault(m.group(1), [])
+        v = norm(m.group(2))
+        if v not in vals:
+            vals.append(v)
+    return out
+
+
+def table_rows(md: str) -> dict[str, tuple[str, str]]:
+    """name -> (light cell, dark cell) for each row starting | `--name` |."""
+    rows = {}
+    for line in md.splitlines():
+        m = re.match(r"\|\s*`--([\w-]+)`\s*\|(.*)\|\s*$", line)
+        if not m:
+            continue
+        cells = [c.strip() for c in m.group(2).split("|")]
+        if len(cells) >= 2:
+            rows[m.group(1)] = (norm(cells[0]), norm(cells[1]))
+    return rows
+
+
+def front_matter(md: str) -> dict[str, dict[str, str]]:
+    fm = re.match(r"---\n(.*?)\n---\n", md, re.S)
+    out: dict[str, dict[str, str]] = {}
+    section = None
+    for line in (fm.group(1) if fm else "").splitlines():
+        top = re.match(r"([\w-]+):\s*$", line)
+        if top:
+            section = top.group(1)
+            out[section] = {}
+            continue
+        kv = re.match(r"  ([\w-]+):\s*\"(.*)\"\s*$", line)
+        if kv and section:
+            out[section][kv.group(1)] = norm(kv.group(2))
+    return out
+
+
+def check(css: str, md: str) -> list[str]:
+    problems = []
+    decl, rows = declarations(css), table_rows(md)
+    for name, values in decl.items():
+        if name not in rows:
+            problems.append(f"--{name} is in page.css but has no row in DESIGN.md")
+            continue
+        light_cell, dark_cell = rows[name]
+        if f"`{values[0]}`" not in light_cell:
+            problems.append(f"--{name}: the light cell should hold `{values[0]}`, it says: {light_cell}")
+        others = values[1:]
+        if not others and dark_cell != "same":
+            problems.append(f"--{name}: nothing overrides it, so the dark cell should say \"same\", it says: {dark_cell}")
+        for v in others:
+            if f"`{v}`" not in dark_cell:
+                problems.append(f"--{name}: the dark cell should hold `{v}`, it says: {dark_cell}")
+    for name in rows:
+        if name not in decl:
+            problems.append(f"--{name} has a row in DESIGN.md but page.css no longer declares it")
+    fm = front_matter(md)
+    for section in ("colors", "rounded"):
+        for key, value in fm.get(section, {}).items():
+            if key in decl and value != decl[key][0]:
+                problems.append(f"front matter {section}.{key} is {value}, page.css's light value is {decl[key][0]}")
+    return problems
+
+
+def main() -> int:
+    problems = check(CSS_PATH.read_text(), MD_PATH.read_text())
+    if problems:
+        print("\n".join(problems))
+        return 1
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

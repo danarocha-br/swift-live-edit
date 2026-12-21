@@ -1,0 +1,715 @@
+/* Swift Live Edit inspector panel. The category standard (a design-tool inspector) at Linear/Raycast precision with Dia's
+   softness. */
+/* Tokens are named for the bench this panel sits on: the canvas, wells that take a value, hairlines, ink and graphite,
+   the Mac's selection blue, and amber that means "live": real data, nothing else.
+   Slice 8 (#19): the floating-card set. A ground behind floating cards (--canvas), tiles inside them (--tile), raised chips
+   (--chip), recessed wells that take a value (--well); three readable text levels (--ink, --ink-2, --graphite) and --faint
+   for disabled controls only. tests/helper/test_contrast.py checks every pair this file draws (rule 50). */
+:root {
+  color-scheme: light;
+  --ground: #ebebee; --canvas: #ffffff; --tile: #f5f5f7; --well: #ececf0; --well-h: #e4e4e8;
+  --chip: #e9e9ed; --chip-h: #dedee3; --chip-dash: #8d8d95; --ro-dash: #cdcdd2;
+  --layer-sel: #f0f0f4;  /* step 11: frame 19's selected layer */
+  --chip-cur: #eef3ff; --chip-cur-line: #6189e6; --chip-cur-ink: #18181b; --label: #52525b;  /* step 11: frame 18; the ring one step deeper, 3:1 on the tile */
+  --status-k: #63636b; --rev-fill: #dedee3;  /* step 11: frame 18's status row, its names and the Rev pill */
+  --hairline: rgba(24, 24, 27, .09); --hairline-2: rgba(24, 24, 27, .16);
+  --ink: #18181b; --ink-2: #3f3f46; --graphite: #63636b; --faint: #9a9aa2;
+  --select: #2459d6; --select-fill: #2563eb; --select-on: #ffffff; --select-wash: #eef3ff; --select-line: #b9cdfb;
+  --ok: #047635; --ok-dot: #22c55e; --ok-wash: #e4f4ea; --bad: #c42b2b; --bad-wash: #fdf0f0; --bad-line: #f2c2c2;
+  --diff-add: #047635; --diff-del: #b42323; --diff-add-wash: #e4f4ea; --diff-del-wash: #fce9e9;  /* step 11: frame 17's washes */
+  --live: #9a4a00; --live-fill: #f59e0b; --live-wash: #fff6e6; --live-line: #f0c36b; --live-well: #fde7bf; --live-well-ink: #5a2f00;
+  --float: 0 0 0 1px rgba(24, 24, 27, .06), 0 1px 2px -1px rgba(24, 24, 27, .08), 0 8px 24px rgba(24, 24, 27, .08);
+  --float-sm: 0 1px 2px rgba(24, 24, 27, .08);
+  --float-card: var(--float);  /* cards on the ground: light only (#19) */
+  --sheet: 0 -1px 0 rgba(24, 24, 27, .06), 0 -10px 28px rgba(24, 24, 27, .10);  /* step 11: the dock's shadow, cast up */
+  --r-s: 6px; --r: 8px; --r-l: 14px; --r-xl: 20px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --ease: cubic-bezier(.23, 1, .32, 1);
+  --t: 160ms var(--ease);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ground: #111114; --canvas: #1c1c1c; --tile: #252525; --well: #161616; --well-h: #0b0b0d;
+    --chip: #303030; --chip-h: #3b3b3b; --chip-dash: #6e6e6e; --ro-dash: #404040;
+    --layer-sel: #2e2e2e;  /* step 11: frame 13's selected layer */
+    --chip-cur: #676f7f; --chip-cur-line: #676f7f; --chip-cur-ink: #ffffff; --label: #b4b4b4;  /* step 11: frame 11; the slate one step lighter, 3:1 on the tile */
+    --status-k: #b4b4b4; --rev-fill: #252525;  /* step 11: frame 11's status row */
+    --hairline: rgba(255, 255, 255, .07); --hairline-2: rgba(255, 255, 255, .13);
+    --ink: #f4f4f5; --ink-2: #d4d4d8; --graphite: #a1a1aa; --faint: #6e6e76;
+    --select: #7ea6ff; --select-fill: #7ea6ff; --select-on: #111111; --select-wash: #1d2840; --select-line: #34508f;
+    --ok: #5ad283; --ok-dot: #34d06b; --ok-wash: #1e2b22; --bad: #ff8a8a; --bad-wash: #3a1d1f; --bad-line: #6e3034;
+    --diff-add: #7fe0a0; --diff-del: #ff9c9c; --diff-add-wash: #1e2b22; --diff-del-wash: #2b2020;  /* step 11: frame 16's washes */
+    --live: #ffc266; --live-fill: #f59e0b; --live-wash: #2c2112; --live-line: #7a5718; --live-well: #3d2e15; --live-well-ink: #ffe0a8;
+    --float: 0 0 0 1px rgba(255, 255, 255, .08), 0 12px 28px rgba(0, 0, 0, .5);  /* menus and popovers; dark cards carry none (#19) */
+    --float-sm: 0 0 0 1px rgba(255, 255, 255, .06);
+    --float-card: 0 0 0 0 transparent;  /* dark cards carry none: the ground is darker than the card */
+    --sheet: 0 -1px 0 rgba(255, 255, 255, .08), 0 -12px 32px rgba(0, 0, 0, .55);  /* a top edge and a shadow, as the card is no lighter */
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { margin: 0; font: 13px/1.45 var(--sans); background: var(--ground); color: var(--ink); -webkit-font-smoothing: antialiased; }
+::selection { background: var(--select-wash); color: var(--ink); }
+:focus-visible { outline: 2px solid var(--select-fill); outline-offset: 1px; border-radius: var(--r-s); }
+code, pre, kbd { font-family: var(--mono); font-size: 12px; }
+code { background: var(--well); padding: 0 4px; border-radius: 4px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+h2, h3 { margin: 0; }
+p { margin: 0; }
+.small { font-size: 12px; }
+.muted { color: var(--graphite); }
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.row, .walk { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.ico { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+* { scrollbar-width: thin; scrollbar-color: var(--hairline-2) transparent; }
+
+/* buttons */
+button { font: inherit; font-size: 13px; min-height: 28px;  /* step 11: text buttons a size up */ padding: 4px 8px; border: 1px solid var(--hairline); background: var(--canvas);
+  color: var(--ink); border-radius: var(--r-s); cursor: pointer; transition: background var(--t), border-color var(--t), color var(--t); }
+button:hover { background: var(--well); }
+button:active { background: var(--well-h); transform: scale(.97); }
+button { transition: background var(--t), border-color var(--t), color var(--t), transform 100ms var(--ease); }
+button:disabled { cursor: default; color: var(--faint); background: var(--canvas); }
+button.primary { background: var(--select-fill); border-color: var(--select-fill); color: var(--select-on); font-weight: 500; box-shadow: var(--float-sm); }
+button.primary:hover { filter: brightness(1.08); }
+button.primary:disabled { background: var(--well); border-color: transparent; color: var(--faint); box-shadow: none; }
+button.wide { width: 100%; min-height: 36px; }
+kbd { font-size: 11px; margin-left: 4px; color: inherit; }
+.icon-btn { width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center; border-color: transparent; background: var(--well); }
+.icon-btn:hover { background: var(--well-h); }
+
+/* the shell: a top block, a scrolling work area, the composer docked at the bottom */
+.shell { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.top { flex: none; background: var(--ground); }
+.work { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+
+/* status row */
+.bar { display: flex; height: 36px; align-items: stretch; padding: 0 4px; }
+.cell { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 0; height: 100%; padding: 0 8px; border: 0;
+  border-radius: 0; background: transparent; color: var(--ink-2); font-size: 12px; white-space: nowrap; }
+.cell:hover { background: var(--well); }
+.cell[aria-expanded="true"] { background: var(--well); color: var(--ink); }
+.cell > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.cell-k { color: var(--status-k); }
+#chipDataText { color: var(--status-k); }  /* step 11: frame 11 says "Copy of data" as quietly as the names */
+#chipApp { flex: 1 1 auto; color: var(--ink); font-weight: 500; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--graphite); flex: none; }
+#chipApp[data-state="ok"] .dot { background: var(--ok-dot); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok-dot) 20%, transparent); }
+#chipApp[data-state="bad"] .dot { background: var(--bad); }
+#chipApp[data-state="bad"] { color: var(--bad); }
+/* Slice 10 step 14: a status in trouble wraps, so a narrow pane shows the whole sentence ("…or ask Claude to reopen the
+   panel" was cut off after a reload); the bar grows to fit it. */
+.bar:has(#chipApp[data-state="bad"]) { height: auto; min-height: 36px; }
+.bar:has(#chipApp[data-state="bad"]) .cell { height: auto; }  /* stretched to the grown bar, so they stay centred */
+#chipApp[data-state="bad"] { white-space: normal; text-align: left; }
+#chipApp[data-state="bad"] > span:last-child { overflow: visible; text-overflow: clip; padding: 9px 0; line-height: 18px; }
+#chipData[data-state="real"] { color: var(--live); font-weight: 600; }
+#chipData[data-state="bad"] { color: var(--bad); }
+#chipClaude[data-state="busy"] #chipClaudeText { color: var(--select); font-weight: 500; }
+#chipClaude[data-state="off"] #chipClaudeText { color: var(--graphite); }
+#chipClaudeText { font-family: var(--mono); font-size: 12px; color: var(--ink); }
+#chipClaude { gap: 6px; }
+.rev { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+/* Step 11 (frames 11, 18): Rev is one 20 px pill, "Rev" and the number in it. The button keeps the bar's height to be hit. */
+.rev { position: relative; gap: 6px; font-size: 11px; isolation: isolate; }
+.rev::before { content: ""; position: absolute; inset: 8px 0; z-index: -1; border-radius: 10px; background: var(--rev-fill); }
+.rev:hover, .rev:focus-visible { background: transparent; }
+.rev:hover::before { background: var(--chip-h); }
+.rev #chipRevText { color: var(--ink); font-weight: 600; }
+.rev .cell-k { color: var(--label); }  /* frame 18's #63636b is 4.44:1 on its pill; --label is the same grey in dark */
+
+/* the drawer: details for one status cell at a time */
+.drawer { margin: 0 8px 8px; padding: 8px 12px 12px; border-radius: var(--r-l); background: var(--canvas); box-shadow: var(--float-card); animation: drop var(--t); }
+.drawer .small div + div { margin-top: 4px; }
+#dataLine.real { color: var(--live); }
+#dataLine .hold { color: var(--ink); }  /* nothing started: not the amber of a running app's real data */
+#dataLine .confirm { margin-top: 8px; padding: 8px 12px; border: 1px solid var(--live-line); background: var(--live-wash); border-radius: var(--r); color: var(--ink); }
+#tokenLine { overflow-wrap: anywhere; }
+@keyframes drop { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes grow { from { opacity: 0; transform: scale(.96); } }
+
+/* notices: one strip each, under the status row */
+.notices { padding: 8px 8px 0; display: grid; gap: 8px; }
+.notice { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; padding: 8px 8px; border-radius: var(--r);
+  border: 1px solid var(--hairline); background: var(--canvas); font-size: 12px; }
+.notice .walk { margin: 0; flex-wrap: nowrap; }
+.notice > .muted { grid-column: 1; }
+.notice.rebuild, .notice.branch, .notice.rebuild-failed, .notice.rejected, .notice.crashed, .notice.unexpected, .notice.real-data-stuck { border-color: var(--bad-line); background: var(--bad-wash); }
+.notice.rebuilt, .notice.reset { border-color: var(--select-line); background: var(--select-wash); }
+
+/* tabs */
+/* Slice 8 step 3: a segmented track on --well; the current tab is a raised segment */
+.tabs { display: flex; gap: 2px; margin: 4px 8px 8px; padding: 2px; border-radius: var(--r); background: var(--well); }
+.tab { position: relative; flex: 1 1 0; min-width: 0; min-height: 0; height: 28px; padding: 0 8px; border: 0; border-radius: var(--r-s); background: transparent;
+  color: var(--graphite); font-size: 13px; font-weight: 500; display: inline-flex; gap: 8px; align-items: center; justify-content: center; }
+.tab:hover { background: transparent; color: var(--ink); }
+.tab:active { background: transparent; transform: none; }
+.tab[aria-selected="true"] { color: var(--ink); font-weight: 600; background: var(--canvas); box-shadow: var(--float-sm); }
+@media (prefers-color-scheme: dark) { .tab[aria-selected="true"] { background: var(--chip); } }  /* the card's colour is too close to the dark track */
+.tab[hidden] { display: none; }
+.count { font-size: 11px; line-height: 16px; padding: 0 8px; border-radius: 8px; background: var(--well-h); color: var(--ink); font-variant-numeric: tabular-nums; }
+.pane-h { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--graphite); }
+
+/* Inspect: the selection head */
+/* Slice 8 step 3: each tab's content is a card on the ground; groups are tiles inside it */
+.pane { min-width: 0; margin: 0 8px 8px; border-radius: var(--r-xl); background: var(--canvas); box-shadow: var(--float-card); }
+/* Slice 8 step 11 (frames 11, 13, 16, 18): the tab track sits inside the top of the card. .cardtop is the card's top (20 px
+   corners, 6 px padding, as frame 11's Card); the pane under it is the rest of the card, so the rows scroll under a fixed tab
+   bar. Not in a wide window, where Layers has its own column. */
+.cardtop { display: contents; }
+@media (max-width: 759px) {
+  .cardtop { display: block; margin: 8px 8px 0; padding: 6px 6px 0; border-radius: var(--r-xl) var(--r-xl) 0 0; background: var(--canvas);
+    box-shadow: var(--float-card); clip-path: inset(-40px -40px 0 -40px); }
+  .tabs { height: 36px; margin: 0; padding: 3px; border-radius: 12px; }
+  .tab { height: 30px; border-radius: 9px; }
+  .pane { border-radius: 0 0 var(--r-xl) var(--r-xl); clip-path: inset(0 -40px -40px -40px); }
+}
+.selhead { padding: 16px 16px 8px; }
+/* Slice 8 step 4 (#21): frame 33's hero. H7's warning, the eyebrow, the glyph and name, the breadcrumb with ⌥↑/⌥↓ pinned at its
+   right, the file line. The name wraps and never truncates. */
+/* Slice 8 step 11 (frames 11 and 18): the selection is a chip (a glyph box, the name, the view's text) with ⌥↑, ⌥↓ and
+   Details at its right; the breadcrumb and the file line sit under it. */
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "warn warn" "name acts" "crumbs crumbs" "file file";
+  column-gap: 8px; row-gap: 0; padding: 6px 6px 4px; }
+#otherWin { grid-area: warn; margin: 0 6px 6px; }
+.hero .eyebrow { display: none; }  /* frame 11 has no "Selected" line: the chip says it */
+#detail { grid-area: name; align-self: center; }
+.selrow { display: contents; }
+.acts { grid-area: acts; display: flex; align-items: center; gap: 2px; align-self: start; }
+.acts .walk { margin: 0; flex: none; gap: 2px; flex-wrap: nowrap; }
+.hero .icon-btn { width: 32px; height: 32px; border-radius: 10px; background: transparent; color: var(--graphite); }
+.hero .icon-btn .ico { width: 16px; height: 16px; }
+.hero .icon-btn:hover { background: var(--well); color: var(--ink); }
+#detailsBtn[aria-expanded="true"] { background: var(--chip); color: var(--ink); }
+.vhead { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 36px; margin: 0; padding: 6px 14px 6px 6px; border-radius: 12px;
+  background: var(--tile); font-size: 13px; line-height: 19px; font-weight: 600; overflow-wrap: anywhere; }
+.vhead > span { min-width: 0; }
+.vhead .kglyph { width: 24px; height: 24px; padding: 5px; border-radius: 8px; background: var(--chip); color: var(--ink-2); align-self: flex-start; }
+.vhead .vtext { font-weight: 400; }
+.crumbs { grid-area: crumbs; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; margin: 0; padding: 6px 12px 0; list-style: none; font-size: 12px; color: var(--graphite); }
+.crumbs li { display: inline-flex; align-items: center; min-width: 0; }
+.crumbs li + li::before { content: "›" / ""; padding: 0 4px; color: var(--hairline-2); }  /* the alt text keeps it out of the name */
+.crumbs .here { color: var(--ink); font-weight: 500; }
+.crumb { position: relative; min-height: 0; padding: 1px 4px; margin: 0 -4px; border: 0; background: transparent; color: var(--graphite); font-size: 12px; border-radius: 4px; }
+.crumb::after, .opt::after { content: ""; position: absolute; inset: -2px 0; }  /* a 28 px target, no visual change, no overlap */
+.crumb:hover { color: var(--ink); background: var(--well); }
+.selname { margin: 0; overflow-wrap: anywhere; }
+.emptyhint { margin-top: 8px; font-size: 13px; font-weight: 400; color: var(--graphite); letter-spacing: 0; }
+.emptyhint kbd { margin: 0; padding: 1px 6px; border-radius: 4px; background: var(--well); box-shadow: inset 0 -1px 0 var(--hairline-2); color: var(--ink-2); }
+.selname .vtext { color: var(--graphite); }
+.selname.empty-sel { font-size: 13px; font-weight: 500; color: var(--ink-2); }  /* no selection: the sentence at body size, in the hero's place */
+/* the file line is a button: it opens the file in Xcode at the line */
+.selfile { grid-area: file; justify-self: start; min-height: 0; margin: 2px 12px 0; padding: 0; border: 0; border-radius: 4px; background: transparent;
+  font: 11px/16px var(--mono); color: var(--select); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.selfile:hover { background: transparent; text-decoration: underline; text-underline-offset: 2px; }
+.selfile:active { transform: none; }
+.more { margin-top: 8px; font-size: 13px; }
+.more > summary { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; color: var(--graphite); list-style: none; border-radius: 4px; }
+.more > summary::-webkit-details-marker { display: none; }
+.disc { width: 12px; height: 12px; transition: transform var(--t); }
+details[open] > summary > .disc { transform: rotate(90deg); }
+.more > summary:hover { color: var(--ink); }
+.more[open] > *:not(summary) { margin-top: 8px; }
+.grid { display: grid; grid-template-columns: 72px 1fr; gap: 4px 8px; }
+.grid .k { color: var(--graphite); }
+.grid .v { overflow-wrap: anywhere; font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+#values { padding: 8px 8px; background: var(--well); border-radius: var(--r-s); }
+
+/* Slice 8 step 3: a folding tile. The header is a button: chevron, title, and a summary on the right. */
+.tile { background: var(--tile); border-radius: var(--r-l); }
+.fold { padding: 2px 4px; }
+.fold.open { padding-bottom: 12px; }
+.fold-head { width: 100%; min-height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 0; border-radius: var(--r);
+  background: transparent; color: var(--ink); font-size: 13px; font-weight: 600; text-align: left; }
+.fold-head:hover, .fold-head:active { background: transparent; transform: none; }
+.fold-head .disc { color: var(--graphite); }
+.fold-head[aria-expanded="true"] .disc { transform: rotate(90deg); }
+.fold-title { flex: none; }
+.fold-sum { flex: 1; min-width: 0; text-align: right; font-size: 12px; font-weight: 400; color: var(--graphite); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fold-sum:empty { display: none; }
+.fold-body { padding: 4px 8px 0 12px; font-size: 12px; display: grid; gap: 8px; }
+#selMore { margin: 0 6px 4px; }
+#selMore:not(.open) { display: none; }  /* step 11 (frame 11): Details opens from the header's panel button */
+.nothing .hero { padding: 22px 18px; }
+
+/* Plan 8 step 17: the In the app tile. The picture is a well at a fixed height; the crop sits centred in it, the picture
+   moved under it, and the visible part of the view outlined over a light --select-wash.
+   Step 18 (the user, option A): the outline is a ring in two fixed tones, not the panel's theme: the light theme's --select blue
+   (#2459d6, 6.04:1 on a light picture) with a 1 px white halo outside it (17.04:1 on a dark one). The picture follows the
+   app's appearance, not the panel's, so a theme token would fall under 3:1 when the two differ. */
+#appTile { margin: 0 6px 4px; }
+.apppic { display: flex; align-items: center; justify-content: center; width: 100%; height: 120px; min-height: 0; padding: 0; border: 0;
+  border-radius: var(--r); background: var(--well); overflow: hidden; }
+.apppic:hover, .apppic:active { background: var(--well); transform: none; }
+.apppic.dim .appcrop { opacity: .45; }
+.appcrop { position: relative; display: block; flex: none; overflow: hidden; }
+.appcrop[hidden] { display: none; }
+.appcrop img { position: absolute; max-width: none; height: auto; }
+.appoutline { position: absolute; box-sizing: border-box; border: 2px solid #2459d6; border-radius: 2px; box-shadow: 0 0 0 1px #ffffff;
+  background: color-mix(in srgb, var(--select-wash) 40%, transparent); pointer-events: none; }
+.appnote { margin: 0; }
+.nothing .fields { display: none; }
+.nothing .acts { display: none; }
+
+/* Slice 8 step 4 (#21 §5, §6; H6): the Component tile. Its box is its two parts, so the folding line can pin under the tab bar
+   for as long as the rows scroll, open or closed; the open body scrolls normally. */
+.fields { padding-bottom: 16px; }
+#compTile { display: contents; }
+#compTile { --tm: 6px; }
+/* step 11 (frame 11): a row with the component glyph in a box, the name over its summary, and a chevron at the right */
+#compTile > .fold-head { position: sticky; top: 0; z-index: 2; width: calc(100% - 2 * var(--tm)); margin: 6px var(--tm) 4px; padding: 8px 10px 8px 8px;
+  background: var(--tile); border-radius: 12px; align-items: center; gap: 10px; }
+#compTile.open > .fold-head { border-radius: 12px 12px 0 0; margin-bottom: 0; }
+#compTile > .fold-head .cbox { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; background: var(--chip); color: var(--graphite); }
+#compTile > .fold-head .ctext { flex: 1 1 auto; min-width: 0; display: grid; }
+#compTile > .fold-head .fold-title { font-size: 13px; line-height: 19px; font-weight: 500; overflow-wrap: anywhere; }
+#compTile > .fold-head .fold-sum { text-align: left; white-space: normal; overflow-wrap: anywhere; line-height: 17px; }
+#compTile > .fold-head .single { font-size: 12px; line-height: 17px; font-weight: 400; color: var(--graphite); }
+#compTile.closed > .fold-head { cursor: default; }
+#compTile.closed > .fold-head .disc { visibility: hidden; }
+.scopebox { margin: 0 var(--tm, 6px) 4px; padding: 0 12px 12px 46px; background: var(--tile); border-radius: 0 0 12px 12px; font-size: 12px;
+  color: var(--ink-2); display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }  /* step 10b: a long place line ellipsizes instead of widening the box */
+.scopebox[hidden] { display: none; }
+.scopebox .definition { color: var(--graphite); overflow-wrap: anywhere; }
+.scopeabout { padding: 8px 0 2px; color: var(--graphite); display: grid; gap: 2px; }
+.scopeabout .definition { overflow-wrap: anywhere; }
+.scopebox .place { font: 12px var(--mono); padding: 4px 0 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--graphite); }
+
+/* value rows: label · control · ⋯ */
+/* groups: tight rows inside, air between, no lines */
+/* Slice 8 step 5 (#18): rows sit in the Text, Layout and Appearance tiles on a three-column grid: an 84 px label, a flexible
+   value and a 28 px ⋯ slot, with no dividers. */
+/* Slice 8 step 11 (the user's gate: frames 11 and 18 replace 33 and 34): each row is its own little card on the pane, 4 px
+   apart; the group's name is a small label above its rows, on the card. */
+.fgroup { margin: 0 6px; display: grid; gap: 4px; }
+.glabel { padding: 8px 12px 2px; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--graphite); }
+.fgroup.solo > .glabel { display: none; }
+.fgroup > .field, .propsmore .field { background: var(--tile); border-radius: 12px; padding: 6px 6px 6px 12px; }
+/* Slice 8 step 11: a ternary is one card, a line per branch sharing three columns: when `cond`, the value, ⋯. Under the
+   value, a quiet dot and "on screen" or "not on screen": a state, not a button. The code branch is its text in full, quiet. */
+.fgroup > .exprcard { display: grid; grid-template-columns: fit-content(140px) minmax(0, 1fr) 28px; gap: 8px 8px; align-items: start;
+  background: var(--tile); border-radius: 12px; padding: 6px 6px 6px 12px; }
+.exprhead { grid-column: 1 / -1; color: var(--label); font-size: 12px; line-height: 17px; }
+.fgroup > .exprcard > .field.brow { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; gap: 2px 8px; align-items: start; padding: 0; }
+.exprcard > .brow > .flabel { grid-row: 1 / span 2; padding-top: 5px; color: var(--graphite); }
+.exprcard > .brow > .rowmenu { grid-column: 3; grid-row: 1; }
+.exprcard > .brow > .bstate { grid-column: 2; margin: 0; padding: 0 0 0 11px; border: 0; background: none; display: flex; align-items: center; gap: 6px; }
+.exprcard > .brow > .bstate::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.exprcard > .brow > .bstate.off::before, .exprcard > .brow > .bstate.unknown::before { background: none; box-shadow: inset 0 0 0 1px currentColor; }
+.exprcard > .brow > .bval { min-width: 0; padding: 5px 11px; background: none; border-radius: 0; font: 12px/18px var(--mono); color: var(--ink-2); overflow-wrap: break-word; }
+.field { position: relative; display: grid; grid-template-columns: 84px minmax(0, 1fr) 28px; gap: 4px 8px; align-items: start; padding: 4px 16px; }
+.field.landed { animation: landed 600ms var(--ease); }
+@keyframes landed { from { background: var(--select-wash); } to { background: transparent; } }
+.field > * { grid-column: 2; min-width: 0; }
+.field > .flabel { grid-column: 1; grid-row: 1; padding-top: 5px; color: var(--label); font-size: 12px; line-height: 17px; overflow-wrap: break-word; }  /* step 11: a long name breaks at its capitals (humps), not mid-word */
+.field > .context { grid-column: 1 / -1; color: var(--graphite); font-size: 12px; }
+.field > .context + .flabel { grid-row: 2; }  /* one row only: a span left empty rows' gaps under one-line rows */
+.field > .rowmenu { grid-column: 3; grid-row: 1; }
+/* Slice 8 step 5: ⋯'s other place is an inset panel under the row's value: its field with a --select ring, the "Writes at …"
+   line, then Close. The shared value above it stays in view. At 380 pt and below it takes the whole row (step 10b). */
+.field > .alt { grid-column: 2 / 4; margin: 4px 0 4px; padding: 8px; background: var(--well); border-radius: var(--r); display: grid; gap: 6px; }
+.alt > .field { display: grid; grid-template-columns: minmax(0, 1fr) 28px; padding: 0; gap: 6px 4px; }
+.alt > .field > .flabel { display: none; }
+.field > .alt > .field > * { grid-column: 1; grid-row: auto; }
+.field > .alt > .field > .rowmenu { grid-column: 2; grid-row: 1; }
+.alt > .field input, .alt > .field input:hover { border-color: var(--select); background: var(--canvas); }
+.alt > .lnk { justify-self: start; text-decoration: none; font-weight: 500; }
+.alt > .lnk:hover { text-decoration: underline; }
+.field > .context ~ .rowmenu { grid-row: 2; }
+.field input { width: 100%; height: 28px; font: 12px var(--mono); padding: 0 10px; border: 1px solid transparent; border-radius: var(--r);
+  background: var(--well); color: var(--ink); transition: border-color var(--t), background var(--t); }
+.field input:hover { background: var(--well-h); }
+.field input:focus { outline: none; border-color: var(--select-fill); background: var(--canvas); box-shadow: 0 0 0 3px var(--select-wash); }
+/* Step 11: a value you can't type in is dashed, like a shortcut chip, but subtle: --ro-dash is decorative (under 3:1).
+   The value's own text is 4.5:1, and the field is read, not operated; a shortcut chip's border is its only edge, so it keeps 3:1. */
+.field input[readonly] { color: var(--graphite); background: transparent; border: 1px dashed var(--ro-dash); }
+.field input[readonly]:focus { box-shadow: none; border-color: var(--ro-dash); }
+/* Slice 8 step 10: a read-only field is still a Tab stop, so it shows the page's focus ring (it stays read-only looking). */
+.field input[readonly]:focus-visible { outline: 2px solid var(--select-fill); outline-offset: 1px; }
+.field.ctl-tokens:not(.ro):has(> .opts .opt.cur) > input, .field.ctl-system:not(.ro):has(> .opts .opt.cur) > input { display: none; }  /* the chips show the current value */
+.numline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.numline > input { flex: 1 1 96px; min-width: 72px; width: auto; }  /* slice 8 step 5: the value has its field's width, as every row */
+.numline .markline { display: contents; }
+/* Step 11 (seen at the gate): the shortcut chips wrap as one group, beside the value when they all fit, else together on
+   the next line, never one beside and one below. */
+.numline .opts.inline { flex: 0 1 auto; gap: 8px; }
+.field.info .measured { padding-top: 4px; color: var(--graphite); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pill { display: block; width: max-content; margin-top: 4px; font-size: 11px; line-height: 16px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--hairline); color: var(--graphite); }
+.pill.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: var(--ok-wash); }
+.pill.off { color: var(--graphite); }
+.delta { display: inline-flex; align-items: center; min-height: 18px; margin-left: 4px; padding: 0 4px; border: 1px solid var(--select-line); border-radius: 4px;
+  background: transparent; font-size: 11px; font-weight: 600; color: var(--select); font-variant-numeric: tabular-nums; cursor: pointer; vertical-align: 1px; }
+.delta:hover { background: var(--select-wash); }
+.opts { display: flex; flex-wrap: wrap; gap: 4px; }
+.opt { position: relative; min-height: 28px; padding: 0 9px; font: 12px var(--mono); border-color: transparent; border-radius: var(--r); background: var(--chip); color: var(--ink-2); display: inline-flex; align-items: center; }
+.opt:hover { background: var(--chip-h); color: var(--ink); }
+/* frames 11 and 18: the current chip is a filled chip in bold ink: a blue wash with a soft ring in light, a slate fill in dark */
+.opt.cur { background: var(--chip-cur); border-color: var(--chip-cur-line); color: var(--chip-cur-ink); font-weight: 700; }
+.opt.cur:hover { background: var(--chip-cur); color: var(--chip-cur-ink); }
+.opt.shortcut { background: transparent; border: 1px dashed var(--chip-dash); color: var(--graphite); }  /* dashed: the token isn't applied; the border is the only cue (#17: 3:1) */
+.opt.more { font-family: var(--sans); background: transparent; color: var(--select); }
+.more-colours { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.more-colours[hidden] { display: none; }
+.group { flex-basis: 100%; font-size: 11px; color: var(--graphite); margin-top: 4px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; box-shadow: inset 0 0 0 1px rgba(127, 127, 127, .35); }
+.swatch.none { background: repeating-linear-gradient(45deg, transparent 0 2px, var(--hairline-2) 2px 4px); }
+.mark { display: inline-block; font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 8px; color: var(--ink-2); border: 1px solid var(--hairline-2); }
+.hint { color: var(--graphite); font-size: 12px; text-wrap: pretty; overflow-wrap: anywhere; }  /* step 10b: a long path or `Name.member` wraps at 301 pt */
+.branch { font-size: 12px; color: var(--graphite); }
+.chip { font: 12px var(--mono); padding: 1px 8px; border-radius: 4px; background: var(--well); color: var(--graphite); overflow-wrap: anywhere; }
+.segments { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.segments input { width: auto; max-width: 100%; }
+.result { font-size: 12px; display: flex; gap: 4px; align-items: flex-start; color: var(--graphite); }
+.result:empty { display: none; }
+.result .ico { margin-top: 2px; }
+.result > span { min-width: 0; overflow-wrap: anywhere; }
+.result.ok .ico { color: var(--ok); }
+.result.bad { color: var(--bad); }
+.field.writing input { opacity: .6; }
+.field.writing > .result { display: flex; }
+.field.writing > .result::before { content: "Writing…"; color: var(--graphite); }
+.field.writing > .result > * { display: none; }
+.field.nudge > .result::before { color: var(--select); font-weight: 600; }
+.flabel.scrub { cursor: ew-resize; user-select: none; touch-action: none; }
+.flabel.scrub .grip { width: 12px; height: 12px; margin-right: 4px; vertical-align: -2px; color: var(--graphite); }
+.flabel.scrub:hover, .flabel.scrub:hover .grip { color: var(--ink); }
+.field .onlyuse[hidden], .rowmenu[hidden] { display: none; }
+
+/* slice 7 step 10: the property rows. An unset row shows the effective value, quieter; the origin line says where a value
+   comes from, its place a link to the origin's layer (#8 §2, §7). */
+.field.unset input { font-style: italic; color: var(--graphite); }  /* slice 8 step 5: unset values stay in their field, quieter */
+.field.unset input:focus { font-style: normal; }
+.field > .origin, .field .sub { font-size: 12px; color: var(--graphite); overflow-wrap: anywhere; text-wrap: pretty; }
+.field .origin code, .field .sub code, .field > .hint code { background: none; padding: 0; color: var(--ink-2); }  /* slice 8 step 5: code in --ink-2 */
+.field .origin .lnk code, .field .sub .lnk code { color: inherit; }
+.field > .origin, .field > .sub { grid-column: 2 / 4; }  /* under the ⋯ too: a narrow panel keeps file:line on one line */
+.field .sub .origin, .field .sub .sub { padding-left: 12px; }
+.field .sub .pill.inline { display: inline-block; margin: 0 0 0 6px; vertical-align: 1px; }
+.lnk { display: inline; min-height: 0; padding: 0; border: 0; border-radius: 2px; background: none; font: inherit; color: var(--select);
+  text-decoration: underline; text-decoration-color: var(--select-line); text-underline-offset: 2px; cursor: pointer; }
+.lnk:hover, .lnk:active { text-decoration-color: currentColor; background: none; transform: none; }
+.lnk code { color: inherit; }
+
+/* the row's ⋯ menu */
+.rowmenu { position: relative; }
+.rowmenu > summary { list-style: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--r-s); color: var(--graphite); cursor: pointer; }
+.rowmenu > summary::-webkit-details-marker { display: none; }
+.rowmenu > summary:hover, .rowmenu[open] > summary { background: var(--well); color: var(--ink); }
+.rowmenu .menu { position: absolute; right: 0; top: 32px; z-index: 5; transform-origin: top right; min-width: 240px; max-width: min(300px, calc(100vw - 40px));
+  padding: 4px; display: grid; gap: 1px; background: var(--canvas); border-radius: var(--r); box-shadow: var(--float); animation: grow var(--t); }
+.rowmenu .menu button { display: flex; align-items: baseline; border: 0; text-align: left; justify-content: flex-start; background: transparent; padding: 6px 8px;
+  font-size: 13px; min-height: 30px; }
+.rowmenu .menu .mtext { flex: 1; min-width: 0; }
+.rowmenu .menu button:hover, .rowmenu .menu button:focus-visible { background: var(--well); }
+.rowmenu .menu .aside { color: var(--graphite); }
+/* Slice 8 step 5: while the menu is open, bare digits 1–6 pick its items; each shows its digit on the right (no extra words). */
+.rowmenu .menu button[data-key]::after { content: attr(data-key) / ""; flex: none; padding-left: 16px; color: var(--graphite); font: 12px var(--mono); }
+.rowmenu .menu button[hidden] { display: none; }
+
+/* after the rows (slice 8 step 5): More (n) as a folding tile, "Ask Claude…" as a quiet --select text button, then "Not editable
+   here (n)" as a dashed tile */
+/* step 11 (frame 11): More, "Ask Claude…" and "Not editable here" are plain 40 px rows on the card; More's rows are cards */
+.propsmore, .noedit { margin: 4px 6px 0; padding: 0; background: transparent; }
+.propsmore > .fold-head, .noedit > .fold-head { min-height: 40px; padding: 0 10px; gap: 10px; }
+.propsmore > .fold-head .fold-title, .noedit > .fold-head .fold-title { font-weight: 400; color: var(--ink-2); }
+.propsmore > .fold-head .disc, .noedit > .fold-head .disc { width: 16px; height: 16px; }
+.propsmore > .fold-body { padding: 0; gap: 4px; font-size: inherit; }
+.noedit > .fold-body { padding: 0; gap: 0; font-size: inherit; }
+.noedit .field { padding-left: 12px; padding-right: 6px; }
+/* Step 11 (seen at the gate): the ternary card in Not editable here, on the fold's own ground like its other rows. */
+.noedit > .fold-body > .exprcard { display: grid; grid-template-columns: fit-content(140px) minmax(0, 1fr) 28px; gap: 8px 8px;
+  align-items: start; padding: 6px 6px 6px 12px; }
+.noedit > .fold-body > .exprcard > .field.brow { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; gap: 2px 8px;
+  align-items: start; padding: 0; }
+.askbox { margin: 0 6px; }
+.askbox > .quiet { width: 100%; min-height: 40px; display: flex; align-items: center; gap: 10px; border: 0; border-radius: 12px; background: transparent;
+  color: var(--select); font-size: 13px; font-weight: 500; padding: 0 10px; text-align: left; }
+.askbox > .quiet .ico { width: 16px; height: 16px; }
+.askbox > .quiet:hover, .askbox > .quiet:active { background: transparent; transform: none; text-decoration: underline; text-underline-offset: 3px; }
+/* Slice 8 step 5: the slow first answer's quiet bars. A label bar and a value bar; never animated, no words, aria-hidden. */
+.field.bar > .lbar { grid-column: 1; width: 44px; height: 8px; margin-top: 10px; border-radius: 4px; background: var(--well); }
+.field.bar > .vbar { grid-column: 2; height: 28px; border-radius: var(--r-s); background: var(--well); }
+.fields > .walk { padding: 0 16px; }
+.fields > .muted:not(.scopebox) { padding: 8px 16px 0; }
+
+/* Layers */
+/* Step 11 (frames 13 and 19): a quiet "Layers" label as Inspect's group labels; rows 36 px, 14 px a level, the file at the
+   right edge; the selected row a neutral fill, its name semibold in ink and only its file in the selection blue. The file
+   stays --graphite, as frame 13's #6a6a6a and frame 19's #9a9aa2 are under 4.5:1. */
+.layers-pane { padding: 4px 6px 16px; }
+.layers-pane .pane-h { padding: 8px 12px 4px; font-weight: 500; letter-spacing: 0; text-transform: none; line-height: 16px; }
+#layers { display: flex; flex-direction: column; gap: 2px; }
+.layer { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px; border-radius: 10px; cursor: pointer;
+  white-space: nowrap; overflow: hidden; font-size: 13px; line-height: 19px; color: var(--ink); }
+.layer:hover { background: var(--well); }
+.layer:focus-visible { outline-offset: -2px; }
+.layer.sel { background: var(--layer-sel); box-shadow: inset 0 0 0 1px var(--hairline); font-weight: 600; }
+.layer .kglyph { width: 16px; height: 16px; color: var(--graphite); }  /* slice 8 step 4: the kind glyph, decorative */
+.layer.sel .kglyph { color: var(--ink); }
+/* step 11 (seen at 800): the file gives way first; a name still too long for the column ends in … instead of being cut */
+.layer .kglyph { flex: none; }
+.layer .lname { flex: none; max-width: calc(100% - 36px); overflow: hidden; text-overflow: ellipsis; }  /* 36: the glyph and the two gaps */
+.layer .loc { flex: 0 1 auto; min-width: 0; margin-left: auto; color: var(--graphite); font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; font-weight: 400; }
+.layer.sel .loc { color: var(--select); }
+
+/* Changes. Slice 8 step 6 (#22, frames 16 and 17): the hero, the Before/After pairs, a folding tile per file with its edit
+   lines as parts, the outside files as dashed tiles, and the Write log as a folding tile, closed. */
+.changes { padding: 0 8px; display: flex; flex-direction: column; gap: 8px; min-height: 100%; }
+.chero { display: flex; align-items: flex-end; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; padding: 16px 8px 4px; }
+.chero-text { flex: 1 1 160px; min-width: 0; display: grid; gap: 2px; }
+.chero .selname.empty-sel { margin-top: 2px; font-weight: 400; }
+/* Step 11 (frames 16 and 17): Inspect's eyebrow rule and its selection chip are not the Changes hero's: "This session" over a
+   plain 22 px title. */
+.chero .eyebrow { display: block; margin: 0; font-size: 11px; line-height: 16px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--graphite); }
+.chero .vhead { display: block; min-height: 0; padding: 0; border-radius: 0; background: none; font-size: 22px; line-height: 28px;
+  letter-spacing: -0.01em; font-weight: 600; }
+.ccounts { margin: 2px 0 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; font-size: 13px; line-height: 18px; color: var(--graphite); }  /* step 11: a size up, more room */
+.ccounts .add, .ccounts .del { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.ccounts .add { color: var(--diff-add); }  /* step 11: the diff's own green and red */
+.ccounts .del { color: var(--diff-del); }
+#undoWhy { margin: 2px 0 0; }
+#undoWhy:empty { display: none; }
+.undo { flex: none; display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; border: 0; border-radius: var(--r);
+  background: transparent; color: var(--ink-2); font-size: 13px; }
+/* step 11: Undo sits on the counts line, its text centred on it (32 px button, 18 px line, 2 px of the line's margin) */
+.chero .undo { align-self: flex-end; margin-bottom: -7px; }
+.undo:hover { background: var(--well); }
+.undo .ico { width: 16px; height: 16px; }
+.undo[hidden] { display: none; }
+
+.screens { display: grid; gap: 8px; }
+.screens:empty { display: none; }
+.pairbox { display: grid; gap: 6px; min-width: 0; }
+.pscreen { margin: 0; padding: 0 8px; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--graphite); overflow-wrap: anywhere; }
+.pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+.shot { margin: 0; min-width: 0; padding: 6px; border-radius: var(--r-l); background: var(--tile); display: grid; gap: 4px; align-content: start; }
+.shot figcaption { padding: 2px 4px 0; font-size: 12px; line-height: 17px; color: var(--graphite); }
+.shot img { width: 100%; height: auto; border-radius: var(--r); display: block; }
+.noimg { margin: 0; padding: 24px 4px; border-radius: var(--r); background: var(--well); text-align: center; font-size: 12px; color: var(--graphite); }
+.pnote { margin: 0; padding: 0 4px 2px; font-size: 11px; line-height: 16px; color: var(--graphite); overflow-wrap: anywhere; }
+#reviewNotOnView { padding: 0 8px; }
+.pline { margin: 0; padding: 0 8px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.pline .ptype { font-weight: 500; color: var(--ink-2); }
+.pline .pothers { margin-left: auto; color: var(--graphite); text-align: right; }
+.pline.pending .ptype, .pline.pending .pothers { color: var(--graphite); }
+.morescreens > .fold-head .fold-title { font-weight: 500; }
+.morescreens > .fold-body { padding: 4px 2px 0; gap: 12px; }
+
+.revlist, .drift { display: grid; gap: 6px; }
+.revlist:empty, .drift:empty { display: none; }
+.rfile { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: 2px 6px 2px 4px; }
+.rfile.open { padding-bottom: 10px; }
+.rfile.flash { animation: flash 900ms var(--ease); }
+@keyframes flash { from { box-shadow: 0 0 0 3px var(--select-line); } to { box-shadow: 0 0 0 3px transparent; } }
+.rfile > .fold-head { min-width: 0; padding: 0 4px 0 6px; font-weight: 400; flex-wrap: wrap; row-gap: 0; }
+.rfile > .fold-body, .rfile > .rdiff { grid-column: 1 / -1; }
+.fpath { flex: 1 1 120px; min-width: 0; font: 12px/17px var(--mono); overflow-wrap: anywhere; padding: 9px 0; }
+.fdir { color: var(--graphite); }
+.fbase { font-weight: 700; color: var(--ink); overflow-wrap: break-word; }
+.counts { display: inline-flex; gap: 8px; font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+.counts .add { color: var(--diff-add); }  /* step 11: the diff's own green and red */
+.counts .del { color: var(--diff-del); }
+.counts .new { color: var(--select); font-family: var(--sans); }
+.showdiff { align-self: start; min-height: 28px; margin-top: 4px; padding: 0 10px; border: 0; border-radius: var(--r); background: transparent; color: var(--graphite); font-size: 13px; }
+.showdiff:hover { background: var(--well); color: var(--ink); }
+.rlines { padding: 4px 4px 0 12px; gap: 12px; }
+.rline { display: flex; align-items: baseline; gap: 10px; font-size: 12px; line-height: 17px; overflow-wrap: anywhere; }
+.rline.flash { animation: landed 900ms var(--ease); }
+.rline .by { flex: none; width: 16px; height: 16px; align-self: flex-start; color: var(--graphite); }
+.rline .by .ico { width: 16px; height: 16px; display: block; }
+.rline .by.claude { color: var(--select); }
+.rparts { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; color: var(--ink); }
+.rparts .chip { padding: 0 5px; border-radius: 5px; background: var(--chip); color: var(--ink); font: 12px/17px var(--mono); }
+.rparts .arrow, .rparts .rvia { color: var(--graphite); }
+/* Step 11 (frames 16 and 17): the new value is the current chip, as Inspect marks the value in use, in bold. */
+.rparts .chip.to { padding: 0 7px; border: 1px solid var(--chip-cur-line); border-radius: 6px; background: var(--chip-cur); color: var(--chip-cur-ink); font-weight: 700; }
+.rparts code { font-size: 12px; }
+/* Slice 8 step 7 (#22 §5): Claude's −/+ lines, frame 16's "Line · Δ3 Claude": a block per side on the diff washes. */
+.hunk { flex: 1 1 100%; min-width: 0; display: grid; gap: 3px; }
+.hunk > div { display: flex; align-items: flex-start; min-width: 0; padding: 3px 8px; border-radius: 6px; font: 11px/16px var(--mono); }
+.hunk > .hdel { background: var(--diff-del-wash); }
+.hunk > .hadd { background: var(--diff-add-wash); }
+.hmark { flex: none; width: 14px; }
+.hdel > .hmark { color: var(--bad); }
+.hadd > .hmark { color: var(--ok); }
+.hcode { min-width: 0; white-space: pre-wrap; word-break: break-all; tab-size: 4; }  /* code breaks anywhere: an indent never strands */
+.hdel > .hcode { color: var(--diff-del); }
+.hadd > .hcode { color: var(--diff-add); }
+.rline .rat { flex: none; font: 11px/17px var(--mono); color: var(--graphite); }
+.rline .stepn { flex: none; min-width: 18px; font-size: 11px; font-weight: 600; color: var(--select); font-variant-numeric: tabular-nums; }
+.rline.outside, .rline.earlier { padding-left: 26px; color: var(--graphite); }  /* slice 9 step 6: an earlier run, folded */
+.rdiff { max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 0; background: none; font: 11px/16px var(--mono);
+  display: grid; gap: 2px; align-content: start; }
+.rdiff > .dl { display: flex; padding: 2px 8px; border-radius: 6px; }
+.rdiff .hcode { word-break: normal; overflow-wrap: break-word; }  /* a long comment breaks between words */
+.rdiff .hmark { flex: none; width: 14px; }
+.rdiff > .dctx .hcode { color: var(--ink-2); }
+.rdiff > .dat .hcode { color: var(--graphite); }
+.rdiff > .ddel { background: var(--diff-del-wash); }
+.rdiff > .dadd { background: var(--diff-add-wash); }
+.rdiff > .ddel > .hmark { color: var(--bad); }
+.rdiff > .dadd > .hmark { color: var(--ok); }
+.rdiff > .ddel > .hcode { color: var(--diff-del); }
+.rdiff > .dadd > .hcode { color: var(--diff-add); }
+.subh { margin: 4px 0 0; padding: 0 8px; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--graphite); }
+.outfile { background: transparent; border: 1px dashed var(--hairline-2); }
+.outfile > .fold-head { padding-left: 10px; }
+.outfile .fbase { font-weight: 400; color: var(--ink-2); }
+.outfile .fdir { color: var(--ink-2); }
+.logtile > .fold-head .fold-title { font-weight: 500; }
+.logtile > .fold-body { padding: 0 8px; gap: 0; }
+.log .line { padding: 4px 0; overflow-wrap: anywhere; }
+.copybox { margin-top: 6px; padding: 8px 8px; border: 1px solid var(--hairline); border-radius: var(--r-s); background: var(--tile); max-height: 160px; overflow: auto; }
+
+/* the dock (slice 8 step 8, #23): one floating card at the bottom. Slim status lines, then on Changes the Commit pill or
+   frame 15's sheet in the field's place, then the request field: one line until it's focused, typed in or prepared. */
+.composer { flex: none; padding: 0 8px 8px; background: var(--ground); }
+.dock { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 6px; border-radius: var(--r-xl); background: var(--canvas); box-shadow: var(--float-card); }
+/* Step 11: the dock is a sheet over the content. Flush with the window's sides and bottom, its top corners round, a
+   shadow cast up; it lies 20 px over the card, which runs on under it, and the scroll ends 20 px higher so nothing stays
+   hidden. */
+.composer { position: relative; z-index: 5; margin-top: -20px; padding: 0; background: none; }
+.dock { padding: 8px 8px 10px; border-radius: var(--r-xl) var(--r-xl) 0 0; box-shadow: var(--sheet); }
+.work { padding-bottom: 12px; scroll-padding-bottom: 28px; }  /* with the card's own 8 px: 20 px, the sheet's overlap; a row Tab reaches scrolls clear of the sheet (the keyboard walk) */
+.slim { padding: 2px 8px; }
+.slim .row { margin-top: 6px; }
+.turn { display: grid; grid-template-columns: auto minmax(0, 1fr); row-gap: 6px; align-items: start; color: var(--ink-2); }
+.turn > #turnText, .turn > button { grid-column: 2; }
+.turn > button { justify-self: start; min-height: 24px; padding: 1px 8px; }
+.spinner { display: none; flex: none; margin: 2.5px 8px 0 0; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--select-line); border-top-color: var(--select-fill); animation: spin .8s linear infinite; }
+.turn.busy .spinner { display: inline-block; }
+@keyframes spin { to { transform: rotate(360deg); } }
+#askState.ok { color: var(--ok); }
+.commit { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+button.pill { width: 100%; min-height: 44px; border-radius: var(--r-l); font-size: 13px; font-weight: 600; }
+/* a chip with a glyph box: frame 15's branch chip and the About chip */
+.dchip { display: flex; align-items: flex-start; gap: 8px; min-width: 0; min-height: 32px; margin: 0; padding: 5px 12px 5px 5px; border-radius: 11px;
+  background: var(--tile); color: var(--ink); font-size: 12px; line-height: 17px; }
+.dchip:empty { display: none; }
+.dchip > :last-child { min-width: 0; padding-top: 2.5px; overflow-wrap: anywhere; }
+.dchip code { background: transparent; padding: 0; font-size: 11px; color: var(--ink-2); }
+.gbox { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; background: var(--chip); color: var(--ink-2); }
+.gbox .ico { width: 14px; height: 14px; }
+.about { color: var(--ink-2); }
+.about .gbox { color: var(--graphite); }
+.about > .dtext:only-child { padding-left: 7px; }
+/* frame 15's sheet */
+.sheet { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.sheet-head { display: flex; align-items: flex-start; gap: 6px; }
+.sheet-head > .dchip { flex: 1 1 auto; }
+.xbtn { flex: none; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; border-color: transparent; background: transparent; color: var(--graphite); border-radius: 11px; }
+.sheet-note { padding: 2px 12px 6px; font-size: 12px; line-height: 17px; color: var(--graphite); }
+.sheet-note:empty { display: none; }
+.dfiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-height: 45vh; overflow: auto; overscroll-behavior: contain; }  /* a long list scrolls in the sheet, so the field-sized card can't fill the panel */
+.dfile { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 10px 14px; border-radius: 12px; background: var(--tile); cursor: pointer; }
+.dfile code { min-width: 0; flex: 1 1 auto; background: transparent; padding: 0; color: var(--ink); line-height: 19px; overflow-wrap: anywhere; }
+.dfile.drift code { color: var(--ink-2); }
+.dcount { flex: none; gap: 6px; font: 11px/19px var(--mono); color: var(--graphite); }
+.dtitle { padding: 10px 12px 2px; font-size: 11px; font-weight: 500; color: var(--graphite); }
+.dfile input { appearance: none; -webkit-appearance: none; flex: none; width: 18px; height: 18px; margin: 0; border-radius: 6px; background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--chip-dash);  /* on the row's --tile: 3:1 (frame 15 filled it --well, which falls short in light) */ display: grid; place-items: center; cursor: pointer; }
+.dfile input:checked { background: var(--select-fill); box-shadow: none; }
+.dfile input:checked::after { content: ""; width: 10px; height: 8px; background: var(--select-on);
+  clip-path: polygon(0 52%, 14% 38%, 38% 62%, 86% 0, 100% 14%, 38% 90%); }
+.sheet-btns { display: flex; gap: 6px; padding-top: 4px; }
+.sheet-btns > button { min-height: 44px; padding: 0 20px; border-radius: var(--r-l); font-size: 13px; }
+.sheet-btns > #doneClose { border-color: transparent; background: var(--tile); }
+.sheet-btns > .primary { flex: 1 1 auto; font-weight: 600; }
+/* the request field: one line, then the whole composer */
+.compose { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.compose:not(.open) > .about, .compose:not(.open) > .compose-foot { display: none; }
+.fieldrow { display: flex; align-items: flex-end; gap: 8px; min-height: 40px; padding: 6px 6px 6px 12px; border-radius: var(--r-l); background: var(--tile);
+  transition: box-shadow var(--t); }
+.fieldrow:focus-within { box-shadow: inset 0 0 0 1px var(--select-line), 0 0 0 3px var(--select-wash); }
+#askText { display: block; flex: 1 1 auto; min-width: 0; height: 28px; max-height: 160px; margin: 0; padding: 4px 0; border: 0; outline: none; resize: none;
+  background: transparent; color: var(--ink); font: 13px/19px var(--sans); }
+.compose.open #askText { min-height: 46px; }
+#askText::placeholder { color: var(--graphite); opacity: 1; }
+button.send { flex: none; width: 28px; height: 28px; min-height: 28px; padding: 0; border-radius: 50%; display: grid; place-items: center; }
+button.send .ico { width: 16px; height: 16px; }
+button.send:disabled { background: var(--chip); border-color: transparent; color: var(--faint); box-shadow: none; }
+.compose-foot { display: flex; align-items: center; gap: 8px; padding: 0 10px 2px; }
+.compose-foot .muted { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.keys { flex: none; margin: 0; font-size: 11px; color: var(--graphite); }
+#askRebuild { flex: none; white-space: nowrap; padding: 1px 8px; border-radius: 99px; background: var(--live-well); color: var(--live-well-ink); font-size: 11px; font-weight: 600; }  /* slice 7 step 9: by Send; step 8: a --live-well pill (step 10b: its own line under 380 pt) */
+
+/* toast */
+.toast { position: fixed; left: 50%; bottom: 128px; transform: translateX(-50%); max-width: calc(100% - 32px); z-index: 20; padding: 8px 12px;
+  border-radius: var(--r); background: var(--ink); color: var(--canvas); font-size: 12px; box-shadow: var(--float); animation: rise var(--t); }
+.toast.bad { background: var(--bad-wash); color: var(--bad); box-shadow: var(--float), inset 0 0 0 1px var(--bad-line); }
+.toast code { background: transparent; color: inherit; }
+@keyframes rise { from { opacity: 0; transform: translate(-50%, 6px); } }
+
+/* real data: the whole panel is framed amber, so it can't be mistaken for the copy */
+body.real .shell::after { content: ""; position: fixed; inset: 0; z-index: 30; pointer-events: none; border: 3px solid var(--live-fill); }
+body.real .top { background: var(--live-wash); }
+body.real #chipData { background: var(--live-fill); color: #1c1203; }
+body.real #chipData .cell-k { color: #3d2a08; }
+body.real #doneBtn, body.real #doneCommit { box-shadow: 0 0 0 2px var(--canvas), 0 0 0 3px var(--live); }  /* a gap, then 1 px of amber: 3:1 on the card, not against the blue (rule 50) */
+body.real #askSend { box-shadow: 0 0 0 2px var(--tile), 0 0 0 3px var(--live); }  /* the same ring in the field (slice 8 step 8) */
+
+/* app not connected: what is shown is last known, not live */
+body.stale #tabInspect .fields, body.stale #tabInspect #selFile, body.stale #tabInspect .selname { opacity: .45; }
+body.stale .layer { opacity: .6; }
+
+/* a wide window: Layers runs the full height on the left; Inspect or Changes and the composer share one column */
+@media (min-width: 760px) {
+  .shell { display: grid; grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+  .top { grid-column: 1 / -1; }
+  .work { display: contents; }
+  .work > .layers-pane { grid-column: 1; grid-row: 2 / span 2; overflow: auto; margin-right: 0; }
+  .work > .pane:not(.layers-pane) { grid-column: 2; grid-row: 2; overflow: auto; min-height: 0; max-width: 780px; padding-bottom: 20px; scroll-padding-bottom: 28px; }  /* under the sheet */
+  .composer > * { max-width: 780px; }
+  .composer { grid-column: 2; grid-row: 3; }
+  .field input { max-width: 420px; }
+  .field { padding-left: 16px; padding-right: 16px; }
+  .fgroup > .field, .propsmore .field { padding: 6px 6px 6px 12px; }
+  .apppic { height: 160px; }
+}
+
+/* a narrow pane: the status cells keep their values; their names stay for screen readers */
+@media (max-width: 520px) {
+  .cell { padding: 0 6px; }  /* step 11: frame 11's 12 px between the cells */
+  /* step 10b: a summary's side rows (Padding, Offset) take the whole row, indented, with their value column under the parent's */
+  .fields .field > .field { grid-column: 1 / -1; padding: 4px 0 4px 12px; grid-template-columns: 84px minmax(0, 1fr) 28px; }  /* over details.folded's 0 */
+}
+/* step 11: frame 11 shows the session at 420; under 400 it no longer fits, and stays for screen readers */
+@media (max-width: 400px) {
+  #chipClaude[data-state=""] #chipClaudeText { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+/* step 11 (seen at 301): under 340 the row keeps one word a cell. The Claude cell says "Claude" when idle and its state
+   ("Working", "Applying", "No session") otherwise, its name then for screen readers; the cells sit closer. */
+@media (max-width: 340px) {
+  .bar { padding: 0 2px; }
+  .cell { padding: 0 4px; }
+  #chipApp { gap: 6px; }
+  #chipClaude:not([data-state=""]) .cell-k { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  /* "No session" is the longest; then Rev's name gives way too, its number staying in the pill */
+  .bar:has(#chipClaude[data-state="off"]) #chipRev .cell-k { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (max-width: 380px) {
+  .field { padding-left: 12px; padding-right: 8px; }
+  .pane, .drawer { margin-left: 4px; margin-right: 4px; }
+  .cardtop { margin-left: 4px; margin-right: 4px; }
+  .composer { padding-left: 4px; padding-right: 4px; margin: 0; }
+  .fgroup, #selMore, .propsmore, .noedit { margin-left: 4px; margin-right: 4px; }
+  #compTile { --tm: 4px; }
+  .hero { padding-left: 4px; padding-right: 4px; }
+  .fgroup > .field, .propsmore .field { padding-left: 10px; padding-right: 2px; }
+  .field > .alt { grid-column: 1 / -1; }  /* step 10b: the other place takes the whole row, so its note isn't squeezed into the value column */
+  .fields .field > .field { grid-template-columns: 68px minmax(0, 1fr) 28px; }
+  .compose-foot:has(> #askRebuild:not([hidden])) { flex-wrap: wrap; }  /* step 10b: the rebuild mark gets its own line over Send */
+  #askRebuild { flex: 1 0 100%; order: -1; white-space: normal; text-align: right; }
+  .compose-foot > .muted { flex: 1 1 0; }  /* and "To:" shares the next line with ⌘↩ */
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+  .spinner { animation: none; width: 8px; height: 8px; margin: 4.5px 10px 0 2px; border: 0; background: var(--select-fill); }  /* slice 8 step 8: a static dot */
+}
