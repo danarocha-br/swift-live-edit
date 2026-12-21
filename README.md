@@ -1,5 +1,11 @@
 # Swift Live Edit
 
+
+
+https://github.com/user-attachments/assets/c20919c3-1b2d-44a7-a014-c890282aa940
+
+
+
 **Click a view in your running Mac app, change its values, and the change is written into your Swift source.**
 
 A [Claude Code](https://claude.com/claude-code) plugin for macOS SwiftUI apps. It saves you the round of editing a
@@ -25,6 +31,12 @@ Then run `/swift-live-edit:run` in your app's folder. The first time, it:
 - shows what a run would do and the `live-edit.json` it would write, and writes it only on your yes;
 - asks before downloading [InjectionNext](#what-gets-downloaded), which does the reloading;
 - takes **several minutes**, to build its own tools and your app. Later runs set up in under a minute.
+
+
+
+https://github.com/user-attachments/assets/baafaabb-8366-49d2-a90f-9408660fed2a
+
+
 
 ## What you can change
 
