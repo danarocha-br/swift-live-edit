@@ -640,9 +640,10 @@ class Refusals(Scratched):
         (kit / "Sources/TestSupport").mkdir()
         (kit / "Sources/TestSupport/Fake.swift").write_text('public let fakeHome = "/Users/tester"\n')
         manifest = kit / "Package.swift"
+        uses = ', dependencies: ["TestSupport"]' if linked else ""  # outside the f-string: Python 3.11 takes no backslash in one
         manifest.write_text(manifest.read_text().replace(
             '.target(name: "NotesKit"),',
-            f'.target(name: "NotesKit"{", dependencies: [\"TestSupport\"]" if linked else ""}),\n'
+            f'.target(name: "NotesKit"{uses}),\n'
             '        .target(name: "TestSupport"),'))
         link_product(folder, "NotesKit")
 
