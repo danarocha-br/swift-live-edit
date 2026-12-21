@@ -1339,7 +1339,7 @@ function drawData() {
     realConfirm, realResult, cancelledHoldAt]);
   if (k === dataKey) return;
   dataKey = k;
-  // The Data cell says which data the app runs on; real data turns the whole panel amber (PRODUCT.md principle 3).
+  // The Data cell says which data the app runs on; real data turns the whole panel amber.
   const real = d.colour === 'real';
   document.body.classList.toggle('real', real);
   // PR4b and PR4e: final (round 10)

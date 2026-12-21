@@ -122,7 +122,7 @@ The first Swift Live Edit command then moves `~/Library/Application Support/live
 | `tests/` | the Python suite (`python -m unittest discover -s tests -t .`) and test fixtures |
 | `plugins/live-edit/generator/` | the Swift generator package (`swift test`) |
 | `docs/adr/` | architecture decision records |
-| `PRODUCT.md`, `DESIGN.md`, `CONTEXT.md` | what it's for, how the panel looks, the project's terms |
+| `DESIGN.md` | how the panel looks: its colours and components, checked by `tools/design-check` |
 
 ## Licence
 
