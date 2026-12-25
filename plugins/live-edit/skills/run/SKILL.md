@@ -30,8 +30,8 @@ Run every command from the app's worktree (the current folder).
    reinstall the pinned copy; reinstall only on a clear yes, with the same script.
 4. If `otherInjection` lists a process, stop and ask the user to quit that InjectionNext. Never kill it.
 5. Run `swift-live-edit start --data "${CLAUDE_PLUGIN_DATA}"` with a 10-minute timeout. It starts the helper if needed, runs setup
-   when it is stale (a first setup takes about two minutes; later ones under a minute) and launches the app. While it runs,
-   tell the user it is building. If it answers `"ok": false`, show the user the start's own reason, word for word
+   when it is stale or Swift files changed since the last build (a first setup takes about two minutes; later ones under a
+   minute) and launches the app. While it runs, tell the user it is building. If it answers `"ok": false`, show the user the start's own reason, word for word
    (`refusal.sentence`, else `sentence`, else `error`), say that the start didn't finish, without claiming the app never
    opened (its window may be up), and, when you wrote `live-edit.json` in this run, that the file stays. A failed start never changes `live-edit.json`: don't delete or rewrite it. Then stop, with three exceptions: an answer with
    `"repair": true` goes on to "Repair" below, `refusal.id` `cloud-store` goes on as said at the end of this step, and

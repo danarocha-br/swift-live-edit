@@ -1,28 +1,31 @@
 """Hand edits (spec 4.7 rules 3, 7, 8, 9; 4.8; 6.5 minimal; plan step 11).
 
-A typed value plus Return: stale check, splice into the real file (one byte range, atomic), regenerate that one file into
-the copy, wait for the reload from the app's stdout (no short timeout: a crash, a relaunch or Rebuild ends it), and on a
-failed reload the compiler's answer about the real file. Every Return ends in exactly one line.
+A typed value plus Return: the panel's checks here (the row again, the stale check, the name check), then the change lands
+through `landing.py`: splice into the real file (one byte range, atomic), regenerate that one file into the copy, wait for
+the reload from the app's stdout (no short timeout: a crash, a relaunch or Rebuild ends it), and on a failed reload the
+compiler's answer about the real file. Every Return ends in exactly one line.
 """
 from __future__ import annotations
 
 import contextlib
-import difflib
 import json
 import os
 import re
-import shlex
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
-from . import appctl, build, datamode, fields as fields_mod, injection, setup as setup_mod, tokens as tokens_mod
+from . import build, fields as fields_mod, landing as landing_mod, setup as setup_mod, tokens as tokens_mod
 from .config import REDIRECT_TEMPLATES
+from .landing import Change
 from .ledger import Ledger
-from .names import APP_TARGET_LINE, WARMING, Names
+from .names import APP_TARGET_LINE, INDEX_NOTE, WARMING, Names, clear_moved_index, index_of
+from .scope import utf8_col
+from .touched import Touched
 
-# The scan's refusals a held reload shows in their own words: each says which database and what didn't move it.
+# The scan's refusals a reload that waits for a Rebuild shows in their own words: each says which database and what didn't move it.
 REFUSALS_IN_OWN_WORDS = frozenset({"database-outside-home", "database-not-redirected"})
 
 FIELDS = [("paddingTop", "Padding top"), ("paddingRight", "Padding right"), ("paddingBottom", "Padding bottom"),
@@ -31,14 +34,26 @@ FIELDS = [("paddingTop", "Padding top"), ("paddingRight", "Padding right"), ("pa
 WATCH_IDLE_S = 0.25  # the real-tree poll while nothing changes (slice 1: 0.3 s)
 WATCH_FAST_S = 0.05  # for WATCH_FAST_FOR_S after any change (the spike's value): the rest of a batch is seen quickly
 WATCH_FAST_FOR_S = 3.0
-# Measured on a large app's 432 files in scope (plan 2 step 3): one look is 2.2 ms; a fixed 50 ms poll costs 5.1 % of a core,
-# 100 ms 2.6 %, 300 ms 1.05 %. The plan's target is under 2 %.
-FAILSAFE_S = 600.0  # not a short timeout: only there so a thread never waits forever (14.3 row 2)
-# A reload's result when a Rebuild asked for the copy while it waited for InjectionNext: the Rebuild builds what it wrote.
-REBUILD_TOOK_OVER = "a rebuild took over before it reloaded"
-DROP = ("-emit-dependencies-path", "-emit-const-values-path", "-emit-reference-dependencies-path",
-        "-serialize-diagnostics-path", "-o", "-index-store-path", "-index-unit-output-path", "-emit-module-path",
-        "-emit-module-doc-path", "-emit-module-source-info-path", "-supplementary-output-file-map")
+LIST_S = 30.0  # how often the watcher lists the tree and reads the project again, whatever the file times say
+COMPARE_S = 2.0  # how often it compares every file's time when the system told of no touch [mine]
+# Plan 2 step 3's target is under 2 % of a core at idle (`tools/queue-check cpu`), so a pass that finds nothing may do next to
+# nothing. Four times a second on a large app's 628 Swift files, on a quiet Mac, where the same work takes several times the CPU
+# time (23 Dec 2026): reading the project (`ctx`) 13 % of a core, comparing the file times 2-3 %.
+
+
+class ProjectRead(NamedTuple):
+    """What the watcher's last `ctx` was read from, and the files' times just before it. A file not known until that read has
+    no time here, so the next pass reads the project once more."""
+    worktree: Path
+    files: list[Path]
+    stamps: dict[Path, tuple | None]
+
+
+class Copied(NamedTuple):
+    """The Swift files as a setup was about to copy them (`Edits.tree_before_copy`), and the project as that setup read it."""
+    ctx: setup_mod.Context
+    known: dict
+    mtimes: dict
 
 
 class Edits:
@@ -47,6 +62,7 @@ class Edits:
         self.lock = threading.Lock()  # held by whatever writes the copy: the apply queue's worker, or a Rebuild
         self._rebuilds_waiting = 0  # Rebuilds waiting for `lock` (`holding_copy`): a reload under it stops its wait
         self._rebuilds_lock = threading.Lock()
+        self._names_lock = threading.Lock()  # `ensure_names` runs from a setup and from picks: one clears the index, one starts the LSP
         self._probe_lock = threading.Lock()  # `_probe_again` runs from a pick and from the warm-up after a launch
         self.tree_lock = threading.Lock()  # a panel write and the watcher's look never interleave
         self.queue = None  # applyqueue.ApplyQueue, set by install
@@ -59,13 +75,18 @@ class Edits:
         self.gen_proc = None
         self.names: Names | None = None
         self.no_probe_seen: object = None  # gen-state's stamp when the LSP last had no name to warm with
-        self.longest_wait_s = 0.0
         self.mtimes: dict[str, int] = {}
         self.known: dict[str, str | None] = {}  # the last text of each file in scope: the "old" side of a change
         self.known_root: Path | None = None
+        self.project_read: ProjectRead | None = None  # the watcher's last `ctx`; None: not read yet, or it couldn't be
+        self.touched = Touched()  # the watcher's own
+        self.followed: frozenset[str] = frozenset()  # the Swift files it follows
+        self.compared_at = 0.0  # when every file time was last compared and none had changed; 0: compare at the next pass
+        self.copied: Copied | None = None  # as the last setup's copy was about to be made
         self.routes = None  # routes.Routes, set by install
         self.on_changes = None  # slice 3: fn(ctx, batch) -> True when a real-data step-back took the batch
         self.live = None  # live.Live, set by install
+        self.landing = landing_mod.production(helper, self)  # every change lands through it (slice 11, rule 62)
         self._survey = None  # (worktree, token types, colour tokens)
         self._styled = None  # slice 7 step 9: ((rel, line, column, mtime, report id), custom modifiers on the line)
         self.index = None  # index.Index of the worktree (slice 7 step 2), refreshed at start and after a reread
@@ -84,8 +105,9 @@ class Edits:
     def holding_copy(self, rebuild: bool = True):
         """`lock`, for a setup (the page's Rebuild, `swift-live-edit rebuild`, `swift-live-edit start`): nothing else reaches the copy
         while it is made again. A reload holds the lock while it waits for InjectionNext, which may never answer (until
-        FAILSAFE_S, ten minutes): while a Rebuild waits here, that wait ends at its next look, with REBUILD_TOOK_OVER, never
-        "injected". The copy file was written whole before the wait began, so the Rebuild builds it.
+        `landing.FAILSAFE_S`, ten minutes): while a Rebuild waits here, that wait ends at its next look, with
+        `landing.REBUILD_TOOK_OVER`, never "injected". The copy file was written whole before the wait began, so the
+        Rebuild builds it.
         `rebuild=False` (a start, which may build nothing): the lock alone, so a reload is never ended for no build."""
         if not rebuild:
             with self.lock:
@@ -120,25 +142,31 @@ class Edits:
         return out
 
     def ensure_names(self, ctx: setup_mod.Context) -> Names:
-        """Started right after setup step 1, in parallel with the build (14.2 row 8); ready once a cross-module name answers."""
-        if self.names is None or self.names.root != ctx.worktree:
-            # SourceKit-LSP's background index builds into each local package's `.build/index-build`, inside the worktree
-            # (gitignored there). Recorded first, so uninstall can remove what our LSP made.
-            remember_lsp_index(Ledger(self.h.paths), ctx.worktree, ctx.facts.packages)
-            # The probe first: setting a state after the LSP thread started raced with its own "warming" (an app with no
-            # package stayed "Still reading the project…" for good; plan 4 step 13).
-            probe = warm_probe(ctx)
-            log = ctx.wt / "logs" / "lsp.stderr.log"
-            if probe:
-                self.names = Names(ctx.worktree, log)
-                self.names.warm_with(*probe)
-            elif not ctx.facts.packages:
-                self.names = Names(ctx.worktree, log, warm=False)
-            else:
-                self.names = Names(ctx.worktree, log, failed=NO_PROBE)
-                self.no_probe_seen = gen_stamp(ctx)
-        else:
-            self._probe_again(ctx)
+        """Started right after setup step 1, in parallel with the build (14.2 row 8); ready once a name from another file answers."""
+        with self._names_lock:
+            if self.names is None or self.names.root != ctx.worktree:
+                # SourceKit-LSP's background index builds into each local package's `.build/index-build`, inside the worktree
+                # (gitignored there). Recorded first, so uninstall can remove what our LSP made.
+                ledger = Ledger(self.h.paths)
+                remember_lsp_index(ledger, ctx.worktree, ctx.facts.packages)
+                # A project folder that was moved takes its index along, and the module cache in it locks the LSP out.
+                cleared = clear_moved_index(ledger, ctx.worktree, ctx.facts.packages, log=getattr(self.h, "log", None))
+                if cleared:
+                    self.h.log("lsp_index_moved", cleared=[str(c) for c in cleared])
+                # The probe first: setting a state after the LSP thread started raced with its own "warming" (an app with no
+                # package stayed "Still reading the project…" for good; plan 4 step 13).
+                probe = warm_probe(ctx)
+                log = ctx.wt / "logs" / "lsp.stderr.log"
+                if probe:
+                    self.names = Names(ctx.worktree, log)
+                    self.names.warm_with(*probe)
+                elif not ctx.facts.packages:
+                    self.names = Names(ctx.worktree, log, warm=False)
+                else:
+                    self.names = Names(ctx.worktree, log, failed=NO_PROBE)
+                    self.no_probe_seen = gen_stamp(ctx)
+                return self.names
+        self._probe_again(ctx)
         return self.names
 
     def _probe_again(self, ctx: setup_mod.Context) -> None:
@@ -708,14 +736,76 @@ class Edits:
         prefixes = [g.split("*")[0] for g in scope]
         return [f for f in r.stdout.split("\0") if f.endswith(".swift") and any(f.startswith(p) for p in prefixes)]
 
-    def reread_tree(self, ctx: setup_mod.Context) -> None:
-        """The texts and mtimes of every Swift file in scope, as they are now: the "old" side of the next change. Run at
-        start and after a Rebuild, which generated every file from the tree as it is."""
-        files = self.scope_files(ctx)
-        self.known = {f: _read(ctx.worktree / f) for f in files}
-        self.mtimes = {f: _mtime(ctx.worktree / f) for f in files}
-        self.known_root = ctx.worktree
+    def read_tree(self, ctx: setup_mod.Context) -> tuple[dict, dict]:
+        """The texts and mtimes of every Swift file in scope, as they are now. Each time before its text: a save in between
+        leaves the older time, so the next look sees it."""
+        mtimes, known = {}, {}
+        for f in self.scope_files(ctx):
+            mtimes[f] = _mtime(ctx.worktree / f)
+            known[f] = _read(ctx.worktree / f)
+        return known, mtimes
+
+    def reread_tree(self, ctx: setup_mod.Context, unless_known: bool = False) -> None:
+        """The tree as it is now becomes the "old" side of the next change. Run at start; after a new build, see
+        `tree_as_built`. `unless_known`: not if this worktree's tree is known by the time it is read."""
+        self._know(ctx, *self.read_tree(ctx), unless_known=unless_known)
+
+    def _know(self, ctx: setup_mod.Context, known: dict, mtimes: dict, built: bool = False,
+              unless_known: bool = False) -> None:
+        with self.tree_lock:
+            if unless_known and self.known_root == ctx.worktree:
+                return  # another was first, `tree_as_built` maybe: this one may hold saves that its build doesn't have
+            self.known, self.mtimes, self.known_root = known, mtimes, ctx.worktree
+            self.compared_at = 0.0  # the last pass compared other times than these
+            if built and self.queue is not None:
+                seen = {}
+
+                def on_disk(rel: str) -> str | None:
+                    seen[rel] = _mtime(ctx.worktree / rel)  # before the text, as in `read_tree`
+                    return _read(ctx.worktree / rel)
+                for rel in self.queue.new_build(known, on_disk):
+                    mtimes[rel] = seen[rel]  # the queue has it: the next look doesn't find it again
         self.ensure_index(ctx).start()
+        review = getattr(self.h, "review", None)
+        if review is not None:
+            try:
+                review.reread()
+            except Exception as e:  # noqa: BLE001  the review never stops a start
+                self.h.log("review_error", error=f"{type(e).__name__}: {e}")
+
+    def tree_before_copy(self, ctx: setup_mod.Context):
+        """A setup is about to copy the sources (`setup.generate`): kept until its build is launched. The copy is made about
+        half a second into a Rebuild; what is saved in the 20 s after it is not in the build. Returns a function that says
+        whether the tree is still the one read here (`setup.generate` copies again when it isn't)."""
+        self.copied = None  # never an earlier setup's, should reading fail
+        known, mtimes = self.read_tree(ctx)
+        self.copied = Copied(ctx, known, mtimes)
+        return lambda: mtimes == {f: _mtime(ctx.worktree / f) for f in self.scope_files(ctx)}
+
+    def built_ctx(self) -> setup_mod.Context:
+        """The project the new build was made from, as its setup read it. Read again, a `live-edit.json` that is half saved just
+        then would fail it, and the build would never be taken as known. It is read again only when the setup couldn't read
+        the tree."""
+        if self.copied is not None and self.copied.ctx.worktree == self.h.worktree:
+            return self.copied.ctx
+        return self.ctx()
+
+    def tree_as_built(self, ctx: setup_mod.Context) -> None:
+        """After a new build is launched: the "old" side of the next change is the tree that build was copied from, not the tree
+        as it is now, so a file saved during the build is seen at the next look and lands as any other change."""
+        self.landing.new_build()
+        copied, self.copied = self.copied, None
+        if copied is None or copied.ctx.worktree != ctx.worktree:
+            self.reread_tree(ctx)
+            return
+        _, known, mtimes = copied
+        for f in known:  # saved since with the text that was built (an edit and its undo): nothing to land
+            with contextlib.suppress(OSError):  # it can't be read just now: the next look asks again
+                now = _mtime(ctx.worktree / f)
+                if now != mtimes[f] and _read(ctx.worktree / f) == known[f]:
+                    mtimes[f] = now
+        self._know(ctx, known, mtimes, built=True)
+        self.listed_at = 0.0  # a file added during the build too, at the next look
 
     def ensure_index(self, ctx: setup_mod.Context):
         """The syntax index of the worktree (slice 7 step 2); `start()` refreshes it off the request path."""
@@ -731,19 +821,20 @@ class Edits:
         go to the apply queue as one batch. Returns how many changed. Used by the watcher, and at once by a turn's Stop and
         "Reload now": a file Claude added a moment before stopping must be in the frozen batch (slice 2 step 6)."""
         if self.known_root != ctx.worktree:
-            self.reread_tree(ctx)
-            self.listed_at = time.time()
+            self.listed_at = time.time()  # before the read: a new build meanwhile asks for a listing at the next look
+            self.reread_tree(ctx, unless_known=True)
             return 0
-        if list_new or time.time() - self.listed_at > 30:
+        if list_new or time.time() - self.listed_at > LIST_S:
             for f in self.scope_files(ctx):  # files added since: "old" is None, which routes to Rebuild
                 if f not in self.mtimes:
                     self.mtimes[f] = -1
             self.listed_at = time.time()
         with self.tree_lock:
-            changed = [f for f in list(self.mtimes) if _mtime(ctx.worktree / f) != self.mtimes.get(f)]
+            changed = self._changed(ctx.worktree)
             if not changed:
                 return 0
             self.last_change = time.time()
+            self.compared_at = 0.0
             batch = []
             for f in changed:
                 self.mtimes[f] = _mtime(ctx.worktree / f)
@@ -776,10 +867,58 @@ class Edits:
             self.h.log("look_now_error", error=f"{type(e).__name__}: {e}")
             return 0
 
+    def look_again(self, rel: str) -> None:
+        """The next pass takes this file as changed, whatever its time and whether or not it's touched. Under `tree_lock`."""
+        self.mtimes[rel] = -1
+        self.compared_at = 0.0
+
+    def _changed(self, root: Path) -> list[str]:
+        """The files whose time isn't the one last seen. Under `tree_lock`."""
+        base = os.fspath(root)
+        return [f for f, seen in list(self.mtimes.items()) if _mtime(f"{base}/{f}") != seen]
+
+    def _nothing_to_do(self) -> bool:
+        """Whether a look would find nothing: no file was touched since every file time was compared, or they're all the same
+        still. It compares them, and follows the files there are now, after a touch, when the files aren't the ones followed
+        (another thread adds and removes some: Undo, a turn's Stop), when `compared_at` was reset, and every COMPARE_S whatever
+        the system told. False too for another worktree, a changed project, and when the tree is due to be listed."""
+        root, read = self.h.worktree, self.project_read
+        if self.known_root != root or time.time() - self.listed_at > LIST_S:
+            return False
+        if read is None or read.worktree != root:
+            return False
+        if not self.touched.check() and time.time() - self.compared_at < COMPARE_S and self.mtimes.keys() == self.followed:
+            return True
+        self.compared_at = 0.0
+        base = os.fspath(root)
+        self.followed = frozenset(self.mtimes)
+        self.touched.follow([*map(os.fspath, read.files), *(f"{base}/{f}" for f in self.followed)])
+        if read.stamps != _stamps(read.files):
+            return False
+        with self.tree_lock:
+            if self._changed(root):
+                return False
+            self.compared_at = time.time()
+            return True
+
+    def watch_once(self) -> int:
+        """One pass of the watcher. The project is read (`ctx`) only for a look that has something to do or lists the tree, or
+        when a file it was read from changed: that keeps Xcode's answer ready for the next edit, and a config that can't be
+        read stops every pass until it can. What `files_read` leaves out is seen at the next listing."""
+        if self._nothing_to_do():
+            return 0
+        # Times from before the read: a file saved during it, or one not known until now, makes the next pass read again.
+        before = _stamps(self.project_read.files if self.project_read else [])
+        self.project_read = None
+        self.compared_at = 0.0
+        ctx = self.ctx()
+        self.project_read = ProjectRead(ctx.worktree, setup_mod.files_read(ctx), before)
+        return self.look(ctx)
+
     def watch_real_tree(self) -> None:
-        """Polls the mtimes of the Swift files in scope (adaptive, see WATCH_IDLE_S). The files that changed in one look, and
-        that the edit path didn't just write itself, go to the apply queue. While git holds its index lock nothing is read;
-        while editing is off after a branch change, nothing reaches the copy."""
+        """Looks at the Swift files in scope (adaptive, see WATCH_IDLE_S). The files that changed in one look, and that the
+        edit path didn't just write itself, go to the apply queue. While git holds its index lock nothing is read; while
+        editing is off after a branch change, nothing reaches the copy."""
         def loop():
             self.listed_at = 0.0
             self.last_change = 0.0
@@ -790,7 +929,7 @@ class Edits:
                 if self.routes and self.routes.branch.git_busy:
                     continue
                 try:
-                    self.look(self.ctx())
+                    self.watch_once()
                 except Exception as e:  # noqa: BLE001
                     self.h.log("real_tree_watch_error", error=f"{type(e).__name__}: {e}")
                     time.sleep(2)
@@ -798,88 +937,27 @@ class Edits:
         threading.Thread(target=loop, name="real-tree-watch", daemon=True).start()
 
     def apply_files(self, items: list[dict]) -> dict:
-        """The apply queue's worker, holding self.lock: one settled batch of real-tree changes, in module order."""
-        ctx = self.ctx()
-        return self.outside_batch(ctx, [{"rel": i["rel"], "old": i["old"], "new": i["new"]} for i in items],
-                                  queued={i["rel"]: {"seenAt": i.get("seenAt"), "waitS": round(time.time() - i["at"], 2),
-                                                     "coalesced": i.get("coalesced", 0)} for i in items})
-
-    def outside_batch(self, ctx: setup_mod.Context, batch: list[dict], queued: dict | None = None) -> dict:
-        """One batch of real-tree changes, files already in module order: the data guard, the route (classified together),
-        then held for a Rebuild, or reloaded one at a time with one line per file, then at most one reset."""
-        rels = [b["rel"] for b in batch]
-        names = ", ".join(rels)
-        guard = self.data_guard(ctx, rels)
-        answer = guard or (self.routes.router.classify(ctx, batch) if self.routes
-                           else {"route": "reload", "reason": "", "files": []})
-        for b in batch:
-            self.known[b["rel"]] = b["new"]
-        row = {"files": rels, "by": "file change", "route": answer["route"], "routeReason": answer.get("reason"),
-               "routeMs": answer.get("ms"), "guard": (guard or {}).get("id"), "guardMs": self.last_guard_ms, "queued": queued,
-               "load": round(os.getloadavg()[0], 1)}
-        if answer["route"] == "rebuild":
-            text = self.routes.hold(ctx, answer)
-            row.update(result="held")
-            self.lines.append({"text": f"{names} changed outside the panel. {text}", "ok": True, "at": time.time()})
-        else:
-            # Override values first (spec 4.10): every value the classifier can show at once is shown before the reloads, and
-            # cleared after them, whatever the batch's own route.
-            live_keys = []
-            if self.live is not None:
-                values = {}
-                for fa in answer.get("files", []):
-                    for k, text in (fa.get("liveValues") or {}).items():
-                        v = self.live.number(ctx, text)
-                        if v is not None:
-                            values[k] = v
-                if values:
-                    reply = self.h.ask_app("live", {"values": values}, timeout=1.0)
-                    live_keys = list(values)
-                    row.update(live=values, liveOk=bool(reply.get("ok")), liveAt=round(time.time() * 1000, 1))
-            extra = [f["rel"] for f in answer.get("files", []) if f["rel"] not in rels]
-            results = []
-            for f in rels + extra:
-                if f in (self.routes.held if self.routes else {}):
-                    continue
-                r = self.reload(ctx, f, 0, {"line": 0}, {"bytesAfter": 0, "bytesBefore": 0}, time.time())
-                results.append({"file": f, **r})
-                if r["result"] == "injected":
-                    self.lines.append({"text": f"Reloaded {f} after a change outside the panel ({r['ms'] / 1000:.1f} s)",
-                                       "ok": True, "at": time.time()})
-                else:
-                    self.lines.append({"text": f"{f} changed outside the panel and didn't reload: "
-                                               f"{(r.get('cleanErrors') or r.get('errors') or [r['result']])[0]}",
-                                       "ok": False, "at": time.time()})
-            row["reloads"] = results
-            stale = [r for r in results if r["result"] == "needs rebuild"]
-            if stale and self.routes:
-                # A stale module (dlopen "symbol not found", spec 4.10): the Rebuild line, never Claude.
-                reason = ("another module in the running app is older than this change (a symbol it needs isn't there "
-                          "yet)")
-                self.routes.hold(ctx, {"route": "rebuild", "reason": reason, "files": [
-                    {"rel": r["file"], "route": "rebuild", "findings": [{"route": "rebuild", "reason": reason}]} for r in stale]})
-            if live_keys:
-                self.h.ask_app("liveClear", {"keys": live_keys}, timeout=1.0)
-                row["liveClearedAt"] = round(time.time() * 1000, 1)
-            ok = all(r["result"] == "injected" for r in results)
-            if ok and results and answer["route"] == "reset":
-                reset = self.routes.reset(answer["reason"])
-                row["reset"] = reset.get("ok")
-                row["resetAt"] = round(time.time() * 1000, 1)
-                if not reset.get("ok"):
-                    self.lines.append({"text": f"Reloaded {names}, but the screen didn't start again: {reset.get('error')}",
-                                       "ok": False, "at": time.time()})
-            row["result"] = "injected" if ok else "error"
-        with open(self.h.paths.state / "edits.jsonl", "a") as out:
-            out.write(json.dumps(row, default=str) + "\n")
-        return row
+        """The apply queue's worker, holding self.lock: one settled batch of real-tree changes, in module order. It lands
+        as one change (`landing.py`): the data guard, the route (classified together), then waits for a Rebuild, or
+        reloaded one at a time with one line per file, then at most one reset.
+        A file a new build took while a turn held it (`ApplyQueue.new_build`) is routed from the built text. Still that text,
+        and no reload since took another one along (`Landing.app_has`): nothing to land, and no row for a batch of only
+        such files."""
+        items = [i for i in items if "built" not in i or i["built"] != i["new"]
+                 or self.landing.app_has(i["rel"], i["built"]) != i["new"]]
+        if not items:
+            return {}
+        return self.landing.land(Change.on_disk(
+            [{"rel": i["rel"], "old": i.get("built", i["old"]), "new": i["new"]} for i in items],
+            queued={i["rel"]: {"seenAt": i.get("seenAt"), "waitS": round(time.time() - i["at"], 2),
+                               "coalesced": i.get("coalesced", 0)} for i in items}))
 
     # MARK: the data guard on reloads (decision E1)
 
     def data_guard(self, ctx: setup_mod.Context, rels: list[str]) -> dict | None:
         """Before files reach the copy by reload: the setup scan only runs at Run and Rebuild, so reloaded code would reach no
         other layer (spec 3b.3). A change to the dataRedirect entry's own file, or an uncovered data path in these files,
-        holds the batch as Rebuild; the Rebuild's own scan then refuses if the path is still uncovered."""
+        sends the batch to a Rebuild; the Rebuild's own scan then refuses if the path is still uncovered."""
         t = time.time()
         redirect_files = {e.get("file") for e in ctx.config.entry_points if e.get("template") in REDIRECT_TEMPLATES}
         touched = sorted(set(rels) & redirect_files)
@@ -938,7 +1016,7 @@ class Edits:
             except Exception as e:  # noqa: BLE001  the record never stops an edit
                 self.h.log("review_error", error=f"{type(e).__name__}: {e}")
         if getattr(self.h, "undo", None) is not None:  # plan 6 step 5: its snapshot becomes the last step's
-            self.h.undo.panel_step(step)
+            self.h.undo.panel_step(step, row)
         self.lines.append({"text": row["line"], "ok": row["ok"], "at": time.time()})
         self.timings.append(row)
         with open(self.h.paths.state / "edits.jsonl", "a") as f:
@@ -975,20 +1053,23 @@ class Edits:
         return bool(turns is not None and turns.machine.state != "closed")
 
     def _refuse(self, row: dict, reason: str) -> dict:
-        row.update(ok=False, line=f"Didn't write: {reason}")
-        return row
+        return landing_mod.refuse(row, reason)
 
     def _edit(self, data: dict, t_recv: float) -> dict:
+        """A panel edit in the queue's turn: the panel's checks, then the change lands (`landing.py`)."""
         t_start = time.time()
         if self.live is not None and data.get("liveKey"):
             self.live.released([str(data["liveKey"])])
-        row = self._edit_inner(data, t_recv)
-        row["queueWaitMs"] = round((t_start - t_recv) * 1000)
-        if row.get("ok") and row.get("branchMark") == "hidden":
-            row["line"] += f" · {fields_mod.APPLIED_HIDDEN}"  # the branch is not on screen
-        return row
+        checked = self._check(data, t_recv)
+        if isinstance(checked, Change):
+            checked.row["queueWaitMs"] = round((t_start - t_recv) * 1000)
+            return self.landing.land(checked)
+        checked["queueWaitMs"] = round((t_start - t_recv) * 1000)
+        return checked
 
-    def _edit_inner(self, data: dict, t_recv: float) -> dict:
+    def _check(self, data: dict, t_recv: float) -> dict | Change:
+        """The panel's checks (Q10), on the file as it is now: a refusal row, or the change to land. A metric and an insert
+        or a reset have their own (`_check_decl`, `_check_insert`)."""
         ctx = self.ctx()
         rel, line, column = str(data["path"]), int(data["line"]), int(data["column"])
         field, expect, value = str(data["field"]), str(data["expect"]), str(data["value"])
@@ -1002,9 +1083,9 @@ class Edits:
         if self.routes and self.routes.rebuilding:
             return self._refuse(row, "the app is rebuilding; edit again once it reopens")
         if field.startswith("="):
-            return self._edit_decl(ctx, data, row)
+            return self._check_decl(ctx, data, row)
         if field[:1] in ("+", "-"):
-            return self._edit_insert(ctx, data, row, t_recv)
+            return self._check_insert(ctx, data, row)
         swap = field.startswith("~")
         if swap:  # slice 7 step 8: a `*Metrics` constant swapped on its reading line only ("Change on … only…")
             from . import origin_edits  # noqa: PLC0415
@@ -1058,107 +1139,12 @@ class Edits:
                 return self._refuse(row, c.get("reason") or APP_TARGET_LINE)
         elif plan["kind"] not in ("literal", "string"):
             return self._refuse(row, "this value is an expression, not a literal or a token")
-        with self.tree_lock:
-            before = real.read_text(encoding="utf-8")
-            if getattr(self.h, "undo", None) is not None:
-                self.h.undo.before_write([rel])  # plan 6 step 5: the step's files before its write
-            t_w0 = time.time()
-            out = self.splice("apply", "clean", str(real), f"{line}:{column}", field, expect_src, value)
-            t_written = time.time()
-            if not out.get("ok"):
-                if out.get("id") == "claude-changed":  # the compare and swap just before the rename (rule 9)
-                    row["refusal"] = "claude-changed"
-                    return self._refuse(row, "Claude changed this file while the panel was writing it. Nothing was written.")
-                return self._refuse(row, out.get("error", "the splice refused"))
-            after = real.read_text(encoding="utf-8")
-            self.mtimes[rel] = _mtime(real)
-            self.known[rel] = after
-        diff = [l for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0)
-                if l[:1] in "+-" and l[:3] not in ("+++", "---")]
-        if out.get("unchanged"):
-            row.update(ok=False, result="unchanged", line=f"Didn't write: the file already holds `{out['new']}`")
-            return row
-        row.update(new=json.loads(out["new"]) if string else out["new"], changedLines=len(diff) // 2 or len(diff),
-                   writtenAt=round(t_written * 1000, 1), spliceMs=round((t_written - t_w0) * 1000))
-        self.written(data)
-        row["lineAt"] = plan["line"]
-        name, n = self.origin_count(ctx, data.get("originName"), rel)
-        if name:  # slice 7 step 8 (rule 42): an origin edit names what it covers
-            from . import origin_edits  # noqa: PLC0415
-            where = f"{rel}:{plan['line']}"
-            row["reviewText"] = origin_edits.review_text(str(data.get("label") or field), expect, str(row["new"]), where,
-                                                         name, n)
-            return self._land(ctx, data, row, rel, line, before, after, t_written, t_recv,
-                              where=origin_edits.where_text(where, name, n))
-        return self._land(ctx, data, row, rel, line, before, after, t_written, t_recv)
+        return Change.value(rel, f"{line}:{column}", field, expect, value,
+                            {**row, "liveKey": data.get("liveKey"), "originName": data.get("originName"),
+                             "label": str(data.get("label") or field)},
+                            string=string, on_written=lambda: self.written(data))
 
-    def _land(self, ctx: setup_mod.Context, data: dict, row: dict, rel: str, line: int, before: str, after: str,
-              t_written: float, t_recv: float, where: str | None = None) -> dict:
-        """A panel write that is in the file: held with Claude's turn, held for a rebuild, or reloaded (and overridden
-        first, when it can be). `row` has `changedLines` and `lineAt`; its "Landed in your files" line is set here."""
-        where = where or f"{rel}:{row['lineAt']}"
-        if self.queue is not None and self.queue.is_held(rel):
-            # Claude's turn holds this file: written now, reloaded with the rest when Claude finishes (rule 10).
-            self.queue.join_held(rel, after)
-            row.update(ok=True, result="held-turn", route="held-turn",
-                       line=f"Landed in your files: {where}, {row['changedLines']} line changed. Written. It reloads when "
-                            f"Claude finishes.")
-            return row
-        guard = self.data_guard(ctx, [rel])
-        answer = guard or (self.routes.router.classify(ctx, [{"rel": rel, "old": before, "new": after}]) if self.routes
-                           else {"route": "reload", "reason": "", "files": []})
-        row.update(guard=(guard or {}).get("id"), guardMs=self.last_guard_ms)
-        if self.routes and rel in self.routes.held and answer["route"] != "rebuild":
-            # The running app still has this file's old layout: a reload of it would fail. It waits with the rest.
-            answer = {**answer, "route": "rebuild", "reason": self.routes.held[rel],
-                      "files": [{"rel": rel, "route": "rebuild", "findings": []}]}
-        row.update(route=answer["route"], routeReason=answer.get("reason"), routeMs=answer.get("ms"))
-        if answer["route"] == "rebuild":
-            text = self.routes.hold(ctx, answer)
-            row.update(ok=True, result="held", line=f"Landed in your files: {where}, {row['changedLines']} line changed. {text}")
-            return row
-        live_keys, t_live = [], None
-        if answer["route"] == "override" and self.live is not None:
-            # Shown at once through the override, then compiled in by the reload; the override goes after the reload, so
-            # the screen shows the running code again (spec 4.2).
-            values = {}
-            for fa in answer.get("files", []):
-                for k, text in (fa.get("liveValues") or {}).items():
-                    v = self.live.number(ctx, text)
-                    if v is not None:
-                        values[k] = v
-            if values:
-                reply = self.h.ask_app("live", {"values": values}, timeout=1.0)
-                t_live = time.time()
-                live_keys = list(values)
-                row.update(live=values, liveOk=bool(reply.get("ok")), liveAt=round(t_live * 1000, 1))
-        result = self.reload(ctx, rel, line, {}, {}, t_written)
-        row.update(result)
-        if live_keys:
-            self.h.ask_app("liveClear", {"keys": live_keys}, timeout=1.0)
-            row["liveClearedAt"] = round(time.time() * 1000, 1)
-        applied = ""
-        if t_live is not None:
-            t0 = float(data["returnAt"]) / 1000 if data.get("returnAt") else t_recv
-            applied = f"applied in {t_live - t0:.2f} s, "
-        if result["result"] == "injected" and answer["route"] == "reset":
-            reset = self.routes.reset(answer["reason"])
-            row.update(reset=reset.get("ok"), ok=True,
-                       line=f"Landed in your files: {where}, {row['changedLines']} line changed, reloaded in "
-                            f"{result['ms'] / 1000:.1f} s, then started this screen again" if reset.get("ok") else
-                            f"Landed in your files: {where}, {row['changedLines']} line changed, reloaded, but the screen "
-                            f"didn't start again: {reset.get('error')}")
-        elif result["result"] == "injected":
-            row.update(ok=True, line=f"Landed in your files: {where}, {row['changedLines']} line changed, {applied}"
-                                     f"reloaded in {result['ms'] / 1000:.1f} s")
-
-        else:
-            reason = (result.get("cleanErrors") or result.get("errors") or [result["result"]])[0]
-            row.update(ok=False, line=f"Landed in your files: {where}, {row['changedLines']} line changed, "
-                                      f"but it didn't reload: {reason}")
-        return row
-
-    def _edit_insert(self, ctx: setup_mod.Context, data: dict, row: dict, t_recv: float) -> dict:
+    def _check_insert(self, ctx: setup_mod.Context, data: dict, row: dict) -> dict | Change:
         """Slice 7 step 7 (7b, #9): `+<prop>` writes a row nothing sets, as an insert on the selection; `-<prop>` is "Reset
         to default", a remove. The row is worked out again here from the file as it is (the page's is only a request); the
         generator checks the chain the page read (`chain`) and the removed text (`expect`) against the file (rule 31)."""
@@ -1204,34 +1190,13 @@ class Edits:
             spec = dict(target["spec"])
             row.update(**{"from": expect, "to": inserts.NONE})
         row["spec"] = spec
-        with self.tree_lock:
-            before = real.read_text(encoding="utf-8")
-            if getattr(self.h, "undo", None) is not None:
-                self.h.undo.before_write([rel])
-            t_w0 = time.time()
-            out = self.splice(op, "clean", str(real), f"{line}:{column}", json.dumps(spec))
-            t_written = time.time()
-            if not out.get("ok"):
-                if out.get("id") == "claude-changed":
-                    row["refusal"] = "claude-changed"
-                    return self._refuse(row, "Claude changed this file while the panel was writing it. Nothing was written.")
-                return self._refuse(row, out.get("error", "the splice refused"))
-            after = real.read_text(encoding="utf-8")
-            self.mtimes[rel] = _mtime(real)
-            self.known[rel] = after
-        diff = [l for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0)
-                if l[:1] in "+-" and l[:3] not in ("+++", "---")]
-        at = int(out.get("line") or line)
         # An override names its key even on the selection: it changes every view inside that reads it (rule 42).
         env = str(data.get("field") or "")[1:].startswith("environment.")
-        name, n = self.origin_count(ctx, target.get("originName") if target.get("at") or env else None, rel)
-        row.update(new=row["to"], changedLines=max(len([l for l in diff if l[0] == "+"]), len([l for l in diff if l[0] == "-"])),
-                   writtenAt=round(t_written * 1000, 1), spliceMs=round((t_written - t_w0) * 1000), lineAt=at,
-                   reviewText=inserts.review_text(op, label, row["from"], row["to"],
-                                                  origin_edits.where_text(f"{rel}:{at}", name, n)))
-        self.written(data)
-        return self._land(ctx, data, row, rel, line, before, after, t_written, t_recv,
-                          where=origin_edits.where_text(f"{rel}:{at}", name, n))
+        make = Change.insert if op == "insert" else Change.remove
+        return make(rel, f"{line}:{column}", spec,
+                    {**row, "liveKey": data.get("liveKey"), "label": label,
+                     "originName": target.get("originName") if target.get("at") or env else None},
+                    on_written=lambda: self.written(data))
 
     def origin_count(self, ctx: setup_mod.Context, name, rel: str | None = None,
                      line: int | None = None) -> tuple[str | None, int | None]:
@@ -1253,10 +1218,9 @@ class Edits:
             return None, None
         return (str(name), e.get("count")) if e.get("count") is not None else (None, None)
 
-    def _edit_decl(self, ctx: setup_mod.Context, data: dict, row: dict) -> dict:
-        """A metric edited on its declaration (plan 5 step 5, spec 6.2): only the declaration's value changes (rule 31); its
-        file reloads, then every file that reads it (H10), one at a time; a reader that doesn't reload holds a Rebuild
-        ("Needs a rebuild")."""
+    def _check_decl(self, ctx: setup_mod.Context, data: dict, row: dict) -> dict | Change:
+        """A metric edited on its declaration (plan 5 step 5, spec 6.2): only the declaration's value changes (rule 31). The
+        row names the files that read it (H10), which land with it."""
         rel, line, column = str(data["path"]), int(data["line"]), int(data["column"])
         field, expect, value = str(data["field"]), str(data["expect"]), str(data["value"])
         drel, dline, name = field[1:].rsplit(":", 2)
@@ -1278,107 +1242,16 @@ class Edits:
         if why:
             return self._refuse(row, why)
         string = bool(r.get("string"))
-        expect_src = json.dumps(expect, ensure_ascii=False) if string else expect
         readers = list((r.get("metric") or {}).get("readers") or [])
-        real = ctx.worktree / drel
         row.update(file=drel, declaration=f"{drel}:{dline}", metric=name, readers=readers)
-        with self.tree_lock:
-            before = real.read_text(encoding="utf-8")
-            if getattr(self.h, "undo", None) is not None:
-                self.h.undo.before_write([drel])
-            t_w0 = time.time()
-            out = self.splice("decl-apply", "clean", str(real), f"{dline}:1", name, expect_src, value)
-            t_written = time.time()
-            if not out.get("ok"):
-                if out.get("id") == "claude-changed":
-                    row["refusal"] = "claude-changed"
-                    return self._refuse(row, "Claude changed this file while the panel was writing it. Nothing was written.")
-                return self._refuse(row, out.get("error", "the splice refused"))
-            if out.get("unchanged"):
-                row.update(ok=False, result="unchanged", line=f"Didn't write: the file already holds `{out['new']}`")
-                return row
-            after = real.read_text(encoding="utf-8")
-            self.mtimes[drel] = _mtime(real)
-            self.known[drel] = after
-        diff = [l for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0)
-                if l[:1] in "+-" and l[:3] not in ("+++", "---")]
-        row.update(new=json.loads(out["new"]) if string else out["new"], changedLines=len(diff) // 2 or len(diff),
-                   writtenAt=round(t_written * 1000, 1), spliceMs=round((t_written - t_w0) * 1000))
-        self.written(data)
-        # Slice 7 step 8 (rule 42): a metric or a key's default names itself and how often it's used.
-        from . import origin_edits  # noqa: PLC0415
-        name, n = self.origin_count(ctx, data.get("originName"), drel, dline)
         uses = (r.get("metric") or {}).get("uses")
-        if data.get("originName") and isinstance(uses, int) and uses > 0:
-            # The count the row showed ("used N times", SourceKit-LSP's references), so the Landed line says what the row
-            # said (step 14, #18: the index counted another `Metrics.bar` in the same file).
-            name, n = str(data["originName"]), uses
-        where = origin_edits.where_text(f"{drel}:{dline}", name, n)
-        if name:  # the review step names it too, as the Landed line does (step 9's run: it named only the place)
-            row["reviewText"] = origin_edits.review_text(str(data.get("label") or r.get("label") or field), expect,
-                                                         str(row["new"]), f"{drel}:{dline}", name, n)
-        if self.queue is not None and self.queue.is_held(drel):
-            self.queue.join_held(drel, after)
-            row.update(ok=True, result="held-turn", route="held-turn",
-                       line=f"Landed in your files: {where}, {row['changedLines']} line changed. Written. It reloads when "
-                            f"Claude finishes.")
-            return row
-        guard = self.data_guard(ctx, [drel] + readers)
-        answer = guard or (self.routes.router.classify(ctx, [{"rel": drel, "old": before, "new": after}]) if self.routes
-                           else {"route": "reload", "reason": "", "files": []})
-        extra = [f["rel"] for f in answer.get("files", []) if f["rel"] != drel and f["rel"] not in readers]
-        readers += extra
-        row.update(route=answer["route"], routeReason=answer.get("reason"), guard=(guard or {}).get("id"), readers=readers)
-        if answer["route"] == "rebuild":
-            text = self.routes.hold(ctx, answer)
-            row.update(ok=True, result="held", line=f"Landed in your files: {where}, {row['changedLines']} line changed. {text}")
-            return row
-        live_keys = []
-        if answer["route"] == "override" and self.live is not None:
-            values = {}
-            for fa in answer.get("files", []):
-                for k, text in (fa.get("liveValues") or {}).items():
-                    v = self.live.number(ctx, text)
-                    if v is not None:
-                        values[k] = v
-            if values:
-                reply = self.h.ask_app("live", {"values": values}, timeout=1.0)
-                live_keys = list(values)
-                row.update(live=values, liveOk=bool(reply.get("ok")), liveAt=round(time.time() * 1000, 1))
-        t0 = time.time()
-        result = self.reload(ctx, drel, dline, {"line": dline}, out, t_written)
-        row.update(result)
-        reloads = []
-        if result["result"] == "injected":
-            for f in readers:
-                rr = self.reload(ctx, f, 0, {"line": 0}, {"bytesAfter": 0, "bytesBefore": 0}, time.time(), force=True)
-                reloads.append({"file": f, **{k: rr.get(k) for k in ("result", "ms", "errors")}})
-                if rr["result"] != "injected":
-                    break
-        row["readerReloads"] = reloads
-        row["batchMs"] = round((time.time() - t0) * 1000)
-        if live_keys:
-            self.h.ask_app("liveClear", {"keys": live_keys}, timeout=1.0)
-        n = len(readers)
-        failed = next((x for x in reloads if x["result"] != "injected"), None)
-        if result["result"] != "injected":
-            reason = (result.get("cleanErrors") or result.get("errors") or [result["result"]])[0]
-            row.update(ok=False, line=f"Landed in your files: {where}, {row['changedLines']} line changed, but it didn't "
-                                      f"reload: {reason}")
-        elif failed:
-            reason = f"`{failed['file']}` reads `{name}` and didn't reload"
-            if self.routes and failed["result"] != REBUILD_TOOK_OVER:  # that Rebuild is already on its way
-                self.routes.hold(ctx, {"route": "rebuild", "reason": reason, "files": [
-                    {"rel": failed["file"], "route": "rebuild", "findings": [{"route": "rebuild", "reason": reason}]}]})
-            row.update(ok=True, result="held", line=f"Landed in your files: {where}, {row['changedLines']} line changed. "
-                                                    f"Needs a rebuild: {reason}.")
-        else:
-            also = f", with {n} file{'s' if n != 1 else ''} that read{'s' if n == 1 else ''} it" if n else ""
-            row.update(ok=True, line=f"Landed in your files: {where}, {row['changedLines']} line changed, reloaded{also} in "
-                                     f"{row['batchMs'] / 1000:.1f} s")
-        return row
+        return Change.metric(f"{drel}:{dline}", name, expect, value, readers,
+                             {**row, "liveKey": data.get("liveKey"), "originName": data.get("originName"),
+                              "label": str(data.get("label") or r.get("label") or field)},
+                             string=string, uses=uses if isinstance(uses, int) else None,
+                             on_written=lambda: self.written(data))
 
-    # MARK: regenerate one file, then wait for the reload
+    # MARK: InjectionNext's production adapter (`landing.InjectionNext`): one file regenerated into the copy
 
     def regenerate(self, ctx: setup_mod.Context, rel: str) -> dict:
         if self.gen_proc is None or self.gen_proc.poll() is not None:
@@ -1387,60 +1260,6 @@ class Edits:
         self.gen_proc.stdin.write(rel + "\n")
         self.gen_proc.stdin.flush()
         return json.loads(self.gen_proc.stdout.readline())
-
-    def reload(self, ctx: setup_mod.Context, rel: str, line: int, plan: dict, out: dict, t_written: float,
-               force: bool = False) -> dict:
-        """`force`: a file whose own text didn't change still reloads (a reader of a changed metric, H10): the copy file
-        is saved again with a comment line at its end, as a nudge does."""
-        why = datamode.not_applied(self.h.app_rec)
-        if why:  # before the copy is written: InjectionNext reloads whatever is saved there
-            return {"result": why, "ms": 0}
-        app = appctl.running(self.h.paths)
-        if not app:
-            return {"result": "app not running", "ms": 0}
-        log = Path(app["log"])
-        n_before = _text(log).count("[live-edit] injected")
-        off = _size(log)
-        report = self.regenerate(ctx, rel)
-        t_gen = time.time()
-        self.update_manifest(ctx, rel, report)
-        res = {"genMs": round(report.get("ms", 0), 1), "genAt": round(t_gen * 1000, 1)}
-        if not report.get("wrote"):
-            if not force:
-                return {**res, "result": "no change in the copy", "ms": 0}
-            with open(ctx.copy / rel, "a") as f:
-                f.write(f"\n// live-edit reload {int(time.time() * 1000)}\n")
-            res["forced"] = True
-        pid0 = app["pid"]
-        nudged = injection.nudge(ctx.copy / rel, log, off, give_way=self.rebuild_waiting)
-        res["nudges"] = nudged["nudges"]
-        while time.time() - t_written < FAILSAFE_S:
-            now_app = appctl.running(self.h.paths)
-            if not now_app or now_app["pid"] != pid0:
-                return {**res, "result": "app crashed" if not now_app else "app relaunched",
-                        "ms": round((time.time() - t_written) * 1000)}
-            text = _text(log)
-            if text.count("[live-edit] injected") > n_before:
-                t = time.time()
-                self.longest_wait_s = max(self.longest_wait_s, t - t_written)
-                watch = (self.h.app_rec or {}).get("watch")
-                if watch is not None and hasattr(watch, "burst"):
-                    watch.burst(10.0)  # decision E1: look every 250 ms for 10 s after each reload
-                return {**res, "result": "injected", "ms": round((t - t_written) * 1000), "injectedAt": round(t * 1000, 1)}
-            if self.rebuild_waiting():  # after the look for "injected": a reload that landed says so
-                return {**res, "result": REBUILD_TOOK_OVER, "ms": round((time.time() - t_written) * 1000)}
-            since = _text(log, off)
-            if any(s in since for s in ("Injection failed", "Could not locate", "Injection could not load", "dlopen failed")):
-                time.sleep(0.1)
-                since = _text(log, off)
-                errors = [l.strip()[:300] for l in since.split("\n")
-                          if (": error:" in l and l.startswith("/")) or "Could not locate" in l or "dlopen failed" in l]
-                r = {**res, "result": "needs rebuild" if "dlopen failed" in since else "error",
-                     "ms": round((time.time() - t_written) * 1000), "errors": errors[:6]}
-                r.update(self.clean_check(ctx, rel))
-                return r
-            time.sleep(0.02)
-        return {**res, "result": "no reload result after 10 minutes", "ms": round(FAILSAFE_S * 1000)}
 
     def update_manifest(self, ctx: setup_mod.Context, rel: str, report: dict) -> None:
         if report.get("parseError"):
@@ -1453,37 +1272,9 @@ class Edits:
         tmp.write_text(json.dumps(manifest, sort_keys=True))
         os.replace(tmp, ctx.manifest)
 
-    def clean_check(self, ctx: setup_mod.Context, rel: str) -> dict:
-        """The compiler's answer about the real file: its logged command, typecheck only, the real file as the primary,
-        every other file from the copy (a tagged file's own error can sit at the wrong line)."""
-        t = time.time()
-        copy_path, real_path = str(ctx.copy / rel), str(ctx.worktree / rel)
-        line = ctx.commands.command_for(copy_path)
-        if not line:
-            return {"cleanErrors": ["no compile command for this file: it needs a rebuild"], "cleanMs": 0}
-        argv = shlex.split(line)
-        args, i, tail = [], 0, argv[1:]
-        while i < len(tail):
-            a = tail[i]
-            i += 1
-            if a == "-c":
-                args.append("-typecheck")
-            elif a in DROP:
-                i += 1
-            elif a == "-index-system-modules":
-                continue
-            elif a == "-primary-file":
-                args += ["-primary-file", real_path if tail[i] == copy_path else tail[i]]
-                i += 1
-            else:
-                args.append(real_path if a == copy_path else a)
-        r = subprocess.run([argv[0], *args], capture_output=True, text=True)
-        prefix = str(ctx.worktree) + "/"
-        lines = [l.replace(prefix, "") for l in (r.stdout + r.stderr).split("\n") if ": error:" in l and l.startswith("/")]
-        return {"cleanErrors": lines[:6], "cleanMs": round((time.time() - t) * 1000), "cleanRc": r.returncode}
 
 
-NO_PROBE = "no cross-module name to warm with"
+NO_PROBE = "no name to warm with"
 NO_PROBE_STATE = f"failed: {NO_PROBE}"  # the one failed state that recovers: the copy had no gen-state yet
 WARM_MODULES = 12  # slice 9 step 14: modules on screen the warm-up reaches (props on the root view, one lookup in each other)
 WARM_WAIT_S = 300.0  # how long the warm-up waits for SourceKit-LSP to be ready
@@ -1497,18 +1288,26 @@ def gen_stamp(ctx: setup_mod.Context) -> int | None:
         return None
 
 
-def warm_probe(ctx: setup_mod.Context) -> tuple[str, int, int] | None:
+def warm_probe(ctx: setup_mod.Context) -> tuple[str, int, int] | tuple[str, int, int, bool] | None:
     """A cross-module name to ask while warming: the first `Type.member` in a file of another module, where `Type` is an
     enum or struct the runtime module declares (for example `Space.s4` in FeatureInbox). Its definition answers only once the
     LSP has the packages loaded. A call like `FilterStepper(` is no good: a synthesized init has no definition to return.
     The file must import the runtime module, and `.self`/`.init` are not members: a large app's `Billing/StatusLine.swift`
-    (30 Nov) has `decoder.decode(Line.self, …)` with its own `Line`, which never answers, so the LSP stayed warming."""
+    (30 Nov) has `decoder.decode(Line.self, …)` with its own `Line`, which never answers, so the LSP stayed warming.
+    With no such file (one local package), a name from another file of the packages, marked so that the warm-up also waits
+    for the index."""
     try:
         gen_state = json.loads((ctx.gen_state / "gen-state.json").read_text())
         folder = ctx.worktree / gen_state["runtime"]["folder"].rsplit("/", 1)[0]
         module = gen_state["runtime"]["module"]
     except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return None
+    options = json.loads((ctx.gen_state / "options.json").read_text())
+    return (_cross_module_probe(ctx.worktree, folder, module, options.get("scanInclude", []))
+            or _package_probe(ctx.worktree, options.get("packages", [])))
+
+
+def _cross_module_probe(worktree: Path, folder: Path, module: str, scopes: list[str]) -> tuple[str, int, int] | None:
     imports = re.compile(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*import\s+(?:\w+\s+)?" + re.escape(module) + r"\b", re.M)
     types: set[str] = set()
     for f in folder.rglob("*.swift"):
@@ -1516,8 +1315,8 @@ def warm_probe(ctx: setup_mod.Context) -> tuple[str, int, int] | None:
     if not types:
         return None
     pattern = re.compile(r"\b(" + "|".join(sorted(types)) + r")\.([a-z]\w*)\b")
-    for scope in json.loads((ctx.gen_state / "options.json").read_text()).get("scanInclude", []):
-        base = ctx.worktree / scope.split("*")[0]
+    for scope in scopes:
+        base = worktree / scope.split("*")[0]
         for f in sorted(base.rglob("*.swift")) if base.is_dir() else []:
             if str(f).startswith(str(folder)) or "/Tests/" in str(f) or "/Sources/" not in str(f):
                 continue
@@ -1533,6 +1332,59 @@ def warm_probe(ctx: setup_mod.Context) -> tuple[str, int, int] | None:
     return None
 
 
+# What the compiler doesn't read as code: multiline and raw strings, plain strings, and both kinds of comment.
+NOT_CODE = re.compile(r'#*"""[\s\S]*?"""#*|#+"[^\n]*?"#+|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*[\s\S]*?\*/')
+TYPE_MODIFIERS = r"(?:(?:public|package|internal|final|open|nonisolated|indirect)\s+)*"
+
+
+def _code_lines(text: str) -> list[str]:
+    """The text's lines with everything else blanked, columns kept: strings, comments, and whole `#if` blocks, whose
+    branch may not be compiled at all."""
+    out, depth = [], 0
+    for line in NOT_CODE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text).split("\n"):
+        word = line.lstrip()
+        depth += word.startswith("#if")
+        out.append("" if depth else line)
+        depth -= word.startswith("#endif") and depth > 0
+    return out
+
+
+def _package_probe(worktree: Path, scopes: list[str]) -> tuple[str, int, int, bool] | None:
+    """A `Type.member` in a package file whose `Type` (declared or extended) and `member` another file writes, in the same
+    module or an imported one: that too answers only once the package is loaded. `scopes` are the local packages' sources,
+    never the app's own, which SourceKit-LSP can't place. Stricter than the cross-module pick, since a name that never
+    answers leaves the LSP warming."""
+    files: dict[Path, tuple[str, list[str]]] = {}  # file: its module, its code lines
+    for scope in scopes:
+        base = worktree / scope.split("*")[0]
+        for f in sorted(base.rglob("*.swift")) if base.is_dir() else []:
+            parts = f.relative_to(worktree).parts
+            if "Tests" not in parts:
+                module = parts[parts.index("Sources") + 1] if "Sources" in parts[:-2] else scope
+                files[f] = (module, _code_lines(f.read_text(errors="ignore")))
+    declared: dict[Path, set[str]] = {}  # the types a file declares itself, at any depth
+    written: dict[tuple[str, str], list[Path]] = {}  # (type, member): the files that declare both
+    for f, (_, lines) in files.items():
+        text = "\n".join(lines)
+        declared[f] = set(re.findall(r"\b(?:enum|struct|class|actor|typealias)\s+([A-Z]\w*)", text))
+        types = re.findall(r"^(?:@\w+(?:\([^)]*\))?\s+)*" + TYPE_MODIFIERS + r"(?:enum|struct|class|extension)\s+([A-Z]\w*)",
+                           text, re.M)
+        members = set(re.findall(r"\bstatic\s+(?:let|var|func)\s+([a-z]\w*)", text))
+        for cases in re.findall(r"^\s*(?:indirect\s+)?case\s+([a-z].*)", text, re.M):
+            members.update(re.findall(r"(?:^|,)\s*([a-z]\w*)", cases))
+        for key in ((t, m) for t in types for m in members):
+            written.setdefault(key, []).append(f)
+    for f, (module, lines) in files.items():
+        seen = {module, *re.findall(r"\bimport\s+(?:(?:struct|class|enum)\s+)?(\w+)", "\n".join(lines))}
+        for n, line in enumerate(lines, 1):
+            for m in re.finditer(r"(?<![\w.])([A-Z]\w*)(?:\.[A-Z]\w*)*\.([a-z]\w*)\b", line):
+                others = written.get((m.group(1), m.group(2)), [])
+                if m.group(1) not in declared[f] and f not in others and any(files[o][0] in seen for o in others):
+                    written_line = f.read_text(errors="ignore").split("\n")[n - 1]  # `line` lost its strings' bytes
+                    return (str(f), n, utf8_col(written_line, m.start(2)), True)
+    return None
+
+
 def setup_mod_module(ctx: setup_mod.Context, rel: str) -> str:
     parts = rel.split("/")
     if "Sources" in parts and parts.index("Sources") + 2 < len(parts):
@@ -1540,20 +1392,22 @@ def setup_mod_module(ctx: setup_mod.Context, rel: str) -> str:
     return ctx.facts.app_module
 
 
-def _text(path: Path, offset: int = 0) -> str:
+def _mtime(path: str | Path) -> int:
     try:
-        with open(path, errors="ignore") as f:
-            f.seek(offset)
-            return f.read()
-    except FileNotFoundError:
-        return ""
-
-
-def _mtime(path: Path) -> int:
-    try:
-        return path.stat().st_mtime_ns
+        return os.stat(path).st_mtime_ns
     except FileNotFoundError:
         return 0
+
+
+def _stamps(paths: list[Path]) -> dict[Path, tuple | None]:
+    out: dict[Path, tuple | None] = {}
+    for p in paths:
+        try:
+            st = os.stat(p)
+            out[p] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            out[p] = None
+    return out
 
 
 def _read(path: Path) -> str | None:
@@ -1561,13 +1415,6 @@ def _read(path: Path) -> str | None:
         return path.read_text(encoding="utf-8")
     except (FileNotFoundError, UnicodeDecodeError):
         return None
-
-
-def _size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except FileNotFoundError:
-        return 0
 
 
 def origins_under(layers: list[dict], selected_id) -> list[dict] | None:
@@ -1608,6 +1455,7 @@ def install(helper, web) -> None:
     edits.queue = ApplyQueue(edits)
     edits.watch_real_tree()
     helper.on_setup_begin = lambda worktree: edits.ensure_names(setup_mod.context(helper.paths, worktree))
+    helper.on_copy = edits.tree_before_copy
     helper.on_launched = edits.warm_first_pick  # slice 9 step 14: after the setup's own steps, off its path
     web.routes["/api/fields"] = edits.fields
     web.routes["/api/fields/follow"] = edits.fields_follow  # plan 6 step 7: "Still following…", then the followed rows
@@ -1638,6 +1486,6 @@ def install(helper, web) -> None:
 def remember_lsp_index(ledger: Ledger, worktree: Path, packages) -> None:
     """Each local package's `.build/index-build`, recorded before the helper's LSP makes it (or makes it again)."""
     for pkg in packages:
-        index = worktree / pkg / ".build" / "index-build"
+        index = index_of(worktree / pkg)
         if not index.exists():
-            ledger.remember("dir", index, "SourceKit-LSP background index (made by the helper's LSP)")
+            ledger.remember("dir", index, INDEX_NOTE)

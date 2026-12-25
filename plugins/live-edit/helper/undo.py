@@ -9,8 +9,9 @@
   from the batch's old side (the watcher's last known text: Claude has already written), merged into the same step when one
   turn is released in parts. A snapshot whose write is then refused is left in the chain and never offered.
 - **Undo** takes back the last step only: each file is compared with what the step left (refused with its name if it changed
-  since), written back with a compare and swap, and handed to the apply queue as a change of its own, so the app reloads it.
-  A file the step created is removed, only if its content is still the step's. The step leaves the review.
+  since), written back with a compare and swap, and reloaded, in one landing (`landing.py`, a restore) queued as a panel
+  edit is. A file the step created is removed, only if its content is still the step's. The step leaves the review.
+  A file the step itself put back to an earlier text has left the step (#36 Q1), and Undo leaves it as it is.
 - **One step deep** (9.2): after an undo nothing more can be undone until the next step. The history closes on a branch switch,
   at Done, and when anything other than a step changes one of the last step's files (`/rewind` included).
 - Every git command goes through `git()`, which logs it (risk 1).
@@ -38,7 +39,7 @@ CLOSED = {  # why the history closed, for the log and the page (final, the user 
     "done": "Undo is off: the session was committed.",
     "outside": "Undo is off: a file of the last step changed outside the panel.",
     "undone": "Nothing more to undo: Undo goes back one step only.",
-    # "cleared" (slice 9 step 6) has no sentence: the step left the review, and Undo hides with nothing to say.
+    # "cleared" (slice 9 step 6) has no sentence: all its files left the review, and Undo hides with nothing to say.
 }
 GIT_TIMEOUT_S = 15.0
 IDENTITY = {"GIT_AUTHOR_NAME": "live-edit", "GIT_AUTHOR_EMAIL": "live-edit@localhost",
@@ -166,8 +167,9 @@ class Undo:
             self.pending = None
             self.h.log("undo_error", where="before_write", error=f"{type(e).__name__}: {e}")
 
-    def panel_step(self, step: dict | None) -> None:
-        """The panel's write landed and became `step` (or was refused: `step` None)."""
+    def panel_step(self, step: dict | None, row: dict | None = None) -> None:
+        """The panel's write landed and became `step` (or was refused: `step` None). `row` is the panel's row: a metric's
+        names the files that read it, which its Undo reloads too (Q7)."""
         pending, self.pending = self.pending, None
         if step is None or pending is None:
             return
@@ -175,7 +177,18 @@ class Undo:
         for rel in pending["before"]:
             p = self.wt() / rel
             after[rel] = sha(p.read_text(encoding="utf-8")) if p.is_file() else None
-        self.took(step["id"], pending["commit"], pending["before"], after)
+        review = getattr(self.h, "review", None)
+        if review is not None:
+            # A file put back just before this write, which no one reported: the steps it undid clear now, all but this one.
+            # Left in, they would take this one with them once its text matches one of theirs. Not for a turn's batch: its
+            # old side is the text from when the turn first changed the file, not from just before the step.
+            try:
+                review.clear_reverted({rel: sha(text) for rel, text in pending["before"].items()}, keep=step["id"])
+            except Exception as e:  # noqa: BLE001  the review never stops an edit
+                self.h.log("undo_error", where="put_back", error=f"{type(e).__name__}: {e}")
+        row = row or {}
+        self.took(step["id"], pending["commit"], pending["before"], after, readers=row.get("readers") or (),
+                  metric=row.get("originName") or row.get("metric"))
 
     def claude_step(self, step: dict, entries: list[dict]) -> None:
         """A turn's batch became (or joined) `step`: the old side is the snapshot, the new side what the step left."""
@@ -194,20 +207,39 @@ class Undo:
         except Exception as e:  # noqa: BLE001
             self.h.log("undo_error", where="claude_step", error=f"{type(e).__name__}: {e}")
 
-    def took(self, step_id: int, commit: str, before: dict, after: dict) -> None:
+    def took(self, step_id: int, commit: str, before: dict, after: dict, readers: tuple | list = (),
+             metric: str | None = None) -> None:
         with self.lock:
-            self.save({"step": step_id, "commit": commit, "files": sorted(before),
-                       "present": {r: before[r] is not None for r in before}, "after": after, "at": time.time()})
+            st = {"step": step_id, "commit": commit, "files": sorted(before),
+                  "present": {r: before[r] is not None for r in before}, "after": after, "at": time.time()}
+            if readers:
+                st.update(readers=list(readers), metric=metric)
+            self.save(st)
         review = getattr(self.h, "review", None)
         if review is None:
             return
         # Slice 9 step 6 (#36 Q1): the review keeps the step's files as they were, to clear it when they come back so.
         try:
             review.base(step_id, {rel: sha(text) for rel, text in before.items()})
-            if any(step_id in ids for ids in review.clear_reverted(after).values()):
-                self.close("cleared")  # its change is gone from the review, so there is nothing to undo
+            self.drop(step_id, {rel for rel, ids in review.clear_reverted(after).items() if step_id in ids})
         except Exception as e:  # noqa: BLE001  the review never stops an edit
             self.h.log("undo_error", where="took", error=f"{type(e).__name__}: {e}")
+
+    def drop(self, step_id: int, rels: set[str]) -> None:
+        """`rels` were cleared from the step: Undo takes back only the files Changes still lists for it. Writing a cleared
+        one back would leave a change that no step owns, since the step that wrote it cleared too. None left: nothing to
+        undo."""
+        with self.lock:
+            st = self.state()
+            if not rels or st is None or st.get("closed") or st.get("step") != step_id:
+                return
+            left = [rel for rel in st["files"] if rel not in rels]
+            if left:
+                st.update(files=left, present={rel: st["present"][rel] for rel in left},
+                          after={rel: st["after"][rel] for rel in left})
+                self.save(st)
+            else:
+                self.close("cleared")
 
     def outside(self, files: list[str]) -> None:
         """A change no step made: the history closes if it touches the last step's files (9.2)."""
@@ -238,54 +270,47 @@ class Undo:
     # MARK: undo
 
     def undo(self, _data: dict | None = None) -> dict:
+        """The last step, taken back (Q8): queued like a panel edit, it lands through `landing.py` as a restore, which
+        writes each file back with a compare and swap and reloads them, a metric step's readers too (Q7). The answer is
+        the page's line, or Undo's refusal (a landing's refusal has no row: no `by`). Not under `self.lock` while it
+        waits: the worker takes it to write."""
+        from .landing import Change  # noqa: PLC0415
         edits = self.h.edits
-        with self.lock:
-            st = self.state()
-            if not st or not st.get("step") or st.get("closed"):
-                why = CLOSED.get((st or {}).get("closed")) if st else None
-                return {"ok": False, "error": why or NOTHING}
-            q = edits.queue
-            turn_open = edits.turn_open() if hasattr(edits, "turn_open") else False
-            for rel in st["files"]:
-                if turn_open or (q is not None and q.is_held(rel)):
-                    return {"ok": False, "error": TURN_OPEN.format(file=rel)}
-            wt = self.wt()
-            with edits.tree_lock:
-                now = {}
-                for rel in st["files"]:
-                    p = wt / rel
-                    now[rel] = p.read_text(encoding="utf-8") if p.is_file() else None
-                    if sha(now[rel]) != st["after"].get(rel):
-                        return {"ok": False, "error": CHANGED_SINCE.format(file=rel)}
-                back = {rel: (self.blob_text(st["commit"], rel) if st["present"][rel] else None) for rel in st["files"]}
-                batch = []
-                for rel in st["files"]:
-                    p = wt / rel
-                    if sha(p.read_text(encoding="utf-8") if p.is_file() else None) != sha(now[rel]):  # compare and swap
-                        return {"ok": False, "error": CHANGED_SINCE.format(file=rel)}
-                    if back[rel] is None:
-                        p.unlink(missing_ok=True)
-                    else:
-                        tmp = p.with_name(f".{p.name}.live-edit-undo")
-                        tmp.write_text(back[rel], encoding="utf-8")
-                        os.replace(tmp, p)
-                    edits.known[rel] = back[rel]
-                    if back[rel] is None:
-                        edits.mtimes.pop(rel, None)
-                    else:
-                        edits.mtimes[rel] = os.stat(p).st_mtime_ns
-                    batch.append({"rel": rel, "old": now[rel], "new": back[rel], "undo": True})
-            st["closed"] = "undone"
-            self.save(st)
-        review = getattr(self.h, "review", None)
-        if review is not None:
-            review.undone(st["step"])
-        if q is not None:
-            q.add_files(batch)  # reloaded like any change; the review knows it's an undo, not drift
-        text = UNDONE.format(files=", ".join(f"`{r}`" for r in st["files"]))
-        edits.lines.append({"text": text, "ok": True, "at": time.time()})
-        self.h.log("undo", step=st["step"], files=st["files"])
-        return {"ok": True, "line": text, "step": st["step"], "files": st["files"]}
+        asked_at = time.time()
+        seen: dict = {}
+
+        def run() -> dict:
+            seen["step"] = self.state()  # read in the queue's turn, after whatever was ahead of it landed
+            return edits.landing.land(Change.restore(seen["step"], asked_at))
+        first = ((self.state() or {}).get("files") or [None])[0]
+        q = edits.queue
+        try:
+            if q is None:
+                with edits.lock:
+                    row = run()
+            else:
+                row = q.run_panel(run, rel=first)
+        except Exception as e:  # noqa: BLE001
+            if not self.wrote(seen.get("step")):
+                raise
+            # Written back and closed, then the reload failed: the files are as they were, so the page hears that.
+            self.h.log("undo_error", where="reload", error=f"{type(e).__name__}: {e}")
+            row = {"by": "file change"}
+        return self.answer(seen["step"]) if "by" in row else row
+
+    def wrote(self, st: dict | None) -> bool:
+        """`st`'s step was undone (its files written back): the history now says so."""
+        now = self.state() or {}
+        return bool(st) and now.get("step") == st.get("step") and now.get("closed") == "undone"
+
+    def answer(self, st: dict) -> dict:
+        """What the page shows for an Undo that wrote `st`'s files: its line, and the step whose receipts go."""
+        return {"ok": True, "line": undone_line(st["files"]), "step": st["step"], "files": st["files"]}
+
+
+def undone_line(files: list[str]) -> str:
+    """The page's line for an Undo of `files`."""
+    return UNDONE.format(files=", ".join(f"`{r}`" for r in files))
 
 
 def remove_ref(entry: str, dry_run: bool = False) -> dict:

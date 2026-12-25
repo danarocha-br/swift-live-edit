@@ -36,9 +36,9 @@
             return bySerial.count
         }
 
-        nonisolated static func prune(live serials: Set<Int>) {
+        nonisolated static func prune(live serials: Set<Int>, upTo settled: Int) {
             lock.lock()
-            bySerial = bySerial.filter { serials.contains($0.key) }
+            bySerial = bySerial.filter { $0.key > settled || serials.contains($0.key) }
             lock.unlock()
         }
 

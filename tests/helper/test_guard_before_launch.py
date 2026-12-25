@@ -227,6 +227,7 @@ class Interposable(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d)
             (base / "gen").mkdir()
+            (base / "state").mkdir()
             ctx = SimpleNamespace(worktree=base / "wt", wt=base / "state", copy=base / "copy", gen_state=base / "gen",
                                   paths=None, config=None,
                                   facts=SimpleNamespace(classic=classic, target_name=target_name, project="A.xcodeproj",
@@ -236,6 +237,7 @@ class Interposable(unittest.TestCase):
                     mock.patch.object(setup.envkeys, "keys_for", lambda **kw: []), \
                     mock.patch.object(setup.config, "gen_options", lambda cfg, facts, runtime: {}), \
                     mock.patch.object(setup.subprocess, "run", lambda argv, **kw: ok), \
+                    mock.patch.object(setup, "swift_files", lambda ctx: []), \
                     mock.patch.object(setup.build, "mark_interposable",
                                       lambda copy, project, target: marked.append((project, target)) or {"interposable": "added"}):
                 out = setup.generate(ctx, None)

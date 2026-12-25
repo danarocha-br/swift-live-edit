@@ -21,9 +21,11 @@ the helper's boot time and its turn number, so a restart never joins a new turn 
 
 **Clear on revert** (slice 9 step 6, #36 Q1): each step's files as they were before it are kept as hashes (a `base` row, from
 its undo snapshot). When a file's content equals a step's base for it again, a `cleared` row takes that file out of that step
-and of every later step on it; a step left with no file leaves the review. **Runs** (#36 Q2): each `/swift-live-edit:run` writes a
-`run` row with the diff's counts then. Steps before the last one are an earlier run's: the review folds them into one line
-per file, and step numbers (`n`) start again at 1 in each run. Ids stay unique across the whole record (#36 Q3).
+and of every later step on it; a step left with no file leaves the review. A file put back while nothing watched (git, with
+Swift Live Edit stopped) clears the same way when the tree is next read (`reread`), or at the next panel write. **Runs** (#36
+Q2): each `/swift-live-edit:run` writes a `run` row with the diff's counts then. Steps before the last one are an earlier run's:
+the review folds them into one line per file, and step numbers (`n`) start again at 1 in each run. Ids stay unique across
+the whole record (#36 Q3).
 """
 from __future__ import annotations
 
@@ -243,8 +245,8 @@ class Review:
     # MARK: reading
 
     def steps(self) -> list[dict]:
-        """The session's steps in order, joins folded in, cleared files taken out. Each has `n`, its number in its run, and
-        `earlier` when an earlier run made it."""
+        """The session's steps in order, joins folded in, cleared files taken out. Each has `n`, its number in its run,
+        `earlier` when an earlier run made it, and `since`: file → the record's row where the step first changed it."""
         with self.lock:
             return self._fold(self._rows())
 
@@ -254,12 +256,12 @@ class Review:
         by_id: dict[int, dict] = {}
         runs = sum(1 for r in rows if r.get("row") == "run")
         run, n = 0, 0
-        for r in rows:
+        for at, r in enumerate(rows):
             kind = r.get("row")
             if kind == "step":
                 n += 1
                 s = {k: v for k, v in r.items() if k != "row"}
-                s.update(n=n, earlier=run < runs)
+                s.update(n=n, earlier=run < runs, since=dict.fromkeys(s["files"], at))
                 by_id[s["id"]] = s
                 out.append(s)
             elif kind == "run":
@@ -269,6 +271,7 @@ class Review:
             elif kind == "join" and r.get("id") in by_id:
                 s = by_id[r["id"]]
                 s["files"] = sorted(set(s["files"]) | set(r.get("files") or []))
+                s["since"] = {**dict.fromkeys(s["files"], at), **s["since"]}
                 s["lines"].extend(r.get("lines") or [])
                 for k in ("turn", "state"):
                     if r.get(k) is not None:
@@ -284,6 +287,8 @@ class Review:
                         continue
                     s["files"] = [f for f in s["files"] if f != rel]
                     s["lines"] = [line for line in s["lines"] if line.get("file") != rel]
+                    s["since"].pop(rel, None)  # the turn may change this file again: later then, and from another text
+                    s.get("base", {}).pop(rel, None)
                     if not s["files"] and not s["lines"]:
                         out.remove(by_id.pop(sid))
         return out
@@ -352,24 +357,41 @@ class Review:
         with self.lock:
             self._append({"row": "base", "id": step_id, "files": before})
 
-    def clear_reverted(self, now: dict[str, str | None]) -> dict[str, list[int]]:
-        """`now`: file → the hash of its content now (None: gone). A file back exactly to how it was before a step clears it
-        from that step and every later step on it (#36 Q1). Returns the steps cleared, by file."""
+    def clear_reverted(self, now: dict[str, str | None], keep: int | None = None) -> dict[str, list[int]]:
+        """`now`: file → the hash of its content now (None: gone), or just before step `keep`, which then never clears. A
+        file back exactly to how it was before a step clears it from that step and every later step on it (#36 Q1). Later is
+        by when each step first changed that file: a request's step is listed when it was sent, and its turn may change the
+        file after the steps below it. Returns the steps cleared, by file."""
         cleared: dict[str, list[int]] = {}
         with self.lock:
-            steps = self.steps()
+            every = [s for s in self.steps() if s["id"] != keep]
             for rel, digest in sorted(now.items()):
-                first = next((i for i, s in enumerate(steps) if rel in s.get("base", {}) and rel in s["files"]
-                              and s["base"][rel] == digest), None)
+                steps = sorted((s for s in every if rel in s["files"]), key=lambda s: s["since"][rel])
+                first = next((i for i, s in enumerate(steps) if rel in s.get("base", {}) and s["base"][rel] == digest), None)
                 if first is None:
                     continue
-                ids = [s["id"] for s in steps[first:]
-                       if rel in s["files"] or any(line.get("file") == rel for line in s["lines"])]
+                ids = [s["id"] for s in steps[first:]]
                 self._append({"row": "cleared", "file": rel, "ids": ids, "at": round(time.time(), 3)})
                 cleared[rel] = ids
         if cleared:
             self.h.log("review_cleared", ids=sorted({i for ids in cleared.values() for i in ids}), files=len(cleared))
         return cleared
+
+    def reread(self) -> None:
+        """The tree was read afresh (at start, after a Rebuild): a file put back while nothing watched clears its steps, as
+        one put back in front of the watcher does, and closes Undo if it was the last step's."""
+        from .undo import sha  # noqa: PLC0415
+        now = {}
+        for rel in sorted({f for s in self.steps() for f in s["files"] if f in s.get("base", {})}):
+            p = Path(self.h.worktree) / rel
+            try:
+                now[rel] = sha(p.read_text(encoding="utf-8")) if p.is_file() else None
+            except (OSError, ValueError):
+                continue  # unreadable now: its steps stay
+        cleared = self.clear_reverted(now)
+        undo = getattr(self.h, "undo", None)
+        if undo is not None and cleared:
+            undo.outside(list(cleared))
 
     def new_run(self, worktree: Path) -> None:
         """`/swift-live-edit:run` (#36 Q2): the steps so far become an earlier run's. The diff's counts now are kept for the files
@@ -601,7 +623,8 @@ def install(helper, web) -> Review:
 
     def this_run() -> list[dict]:
         """The page's steps: this run's, so its Δ marks and count follow the run's own numbers (#36 Q2)."""
-        return [{k: v for k, v in s.items() if k != "base"} for s in review.steps() if not s.get("earlier")]
+        return [{k: v for k, v in s.items() if k not in ("base", "since")} for s in review.steps()
+                if not s.get("earlier")]
 
     def answer(_data=None):
         try:

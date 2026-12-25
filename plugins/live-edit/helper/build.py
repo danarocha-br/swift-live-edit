@@ -137,7 +137,7 @@ def check_scheme(project: Path, project_rel: str, configured: str | None) -> Non
     """A scheme `live-edit.json` names that isn't there, found before a yes or a repair is offered (plan 10 step 11). One
     that isn't shared is asked of `xcodebuild -list`, which also knows the ones it makes on demand, and writes nothing. A
     file in `xcuserdata` isn't enough: it may be another user's."""
-    if not configured or (project / "xcshareddata" / "xcschemes" / f"{configured}.xcscheme").is_file():
+    if not configured or buildsettings.scheme_file(project, configured).is_file():
         return
     try:
         r = subprocess.run([buildsettings.XCODEBUILD, "-list", "-json", "-project", str(project)], capture_output=True,

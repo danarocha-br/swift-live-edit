@@ -100,7 +100,8 @@ class CodeTests(Base):
     def test_the_sample_app_does_not_sync(self):
         from tests.helper import sample_app
         import re
-        for swift in (sample_app.SOURCE / "Ordinary").glob("*.swift"):
+        for swift in [*(sample_app.SOURCE / "Ordinary").glob("*.swift"),
+                      *(sample_app.SOURCE / "Packages").glob("*/Sources/**/*.swift")]:
             self.assertIsNone(re.search(datamode.CLOUD_PATTERN, swift.read_text(), re.M), swift.name)
 
 

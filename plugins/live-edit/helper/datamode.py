@@ -936,7 +936,7 @@ class RealData:
     def on_tree_changes(self, ctx, batch: list[dict]) -> bool:
         """Step 9 (3b.3): in a real-data run, the first change the watcher sees to a data-code file, held in a turn or not,
         from Claude, a hand edit or Xcode, ends the run before anything of it applies: the quit event at once, the record
-        cleared, the held line. Outside a turn the Rebuild on the copy runs at once and takes the change; inside one the app
+        cleared, the notice that it waits. Outside a turn the Rebuild on the copy runs at once and takes the change; inside one the app
         stays closed until the turn closes. An app that doesn't close keeps its record and takes no change until it has
         closed. Returns True when the batch is taken (nothing goes to the apply queue)."""
         from .paths import clone_id  # noqa: PLC0415
@@ -1032,7 +1032,7 @@ class RealData:
 
     def after_rebuild(self) -> None:
         """After a Rebuild that left the app running as asked (a good one, or a failed one with the app still on real data):
-        a branch step-back adds its held line; any real-data line goes once real data runs."""
+        a branch step-back adds its notice; any real-data line goes once real data runs."""
         from .reasons import stepped_back_branch  # noqa: PLC0415
         plan = (self.h.app_rec or {}).get("data") or {}
         r = self._routes()

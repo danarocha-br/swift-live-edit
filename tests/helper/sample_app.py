@@ -17,7 +17,7 @@ BUNDLE_ID = "dev.live-edit.ordinary"
 APP_GROUP = "group.dev.live-edit.ordinary"
 
 APP = "Ordinary/OrdinaryApp.swift"
-IGNORED = ("build", "DerivedData", "xcuserdata", "*.xcuserstate")  # what isn't the app's source, as its .gitignore
+IGNORED = ("build", "DerivedData", "xcuserdata", "*.xcuserstate", ".build", ".swiftpm")  # what isn't the app's source, as its .gitignore
 PROJECT = "Ordinary.xcodeproj/project.pbxproj"
 
 _MODEL_CONTAINER = """    var sharedModelContainer: ModelContainer = {
@@ -237,18 +237,14 @@ def _local_package(root: Path) -> None:
     """A local package with a preview app and a tool of its own: a `@main` and a `main.swift` that aren't the app's."""
     shutil.copytree(REFUSALS / "NotesKit", root / "NotesKit")
     reference = "A1A1A1A1A1A1A1A1A1A1A1A1"
-    _edit(root, PROJECT, "/* Begin XCBuildConfiguration section */", f"""/* Begin XCLocalSwiftPackageReference section */
-		{reference} /* XCLocalSwiftPackageReference "NotesKit" */ = {{
+    _edit(root, PROJECT, "/* End XCLocalSwiftPackageReference section */", f"""\t\t{reference} /* XCLocalSwiftPackageReference "NotesKit" */ = {{
 			isa = XCLocalSwiftPackageReference;
 			relativePath = NotesKit;
 		}};
-/* End XCLocalSwiftPackageReference section */
-
-/* Begin XCBuildConfiguration section */""")
-    _edit(root, PROJECT, "\t\t\tmainGroup = ", f"""\t\t\tpackageReferences = (
+/* End XCLocalSwiftPackageReference section */""")
+    _edit(root, PROJECT, "\t\t\tpackageReferences = (\n", f"""\t\t\tpackageReferences = (
 				{reference} /* XCLocalSwiftPackageReference "NotesKit" */,
-			);
-			mainGroup = """)
+""")
 
 
 VARIANTS = {

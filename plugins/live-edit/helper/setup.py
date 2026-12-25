@@ -4,6 +4,7 @@ the command store, and the launch with the check after launch. Every step is tim
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -128,6 +129,22 @@ def context(paths: Paths, worktree: Path, run=subprocess.run, offline: bool = Fa
     return Context(paths, worktree, cfg, facts)
 
 
+def files_read(ctx: Context) -> list[Path]:
+    """The files `context` works from, and each package's folder: a watcher asks for it again when one of them changes. What
+    isn't here is seen only by asking again: a second project or a workspace, a package's target folder or a path the config
+    names that comes or goes, and the manifest of a package only another package names."""
+    root, facts = ctx.worktree, ctx.facts
+    project = root / facts.project
+    files = [root / config.FILE_NAME, project / "project.pbxproj", *buildsettings.config_files(project, root)]
+    if facts.entitlements:
+        files.append(project.parent / facts.entitlements)
+    if ctx.config.scheme:
+        files.append(buildsettings.scheme_file(project, ctx.config.scheme))
+    for package in facts.packages:
+        files += [root / package, *sorted((root / package).glob("Package*.swift"))]  # the folder: a manifest added
+    return files
+
+
 def read_config(paths: Paths, worktree: Path) -> Context:
     """The first step of every start. `"data": "none"` is refused here when the app's code says otherwise (3b.2): a run
     with no data has no redirect, so the app would open its real data. Nothing is built, stopped or launched yet."""
@@ -156,7 +173,13 @@ def ensure_folders(ctx: Context, ledger: Ledger) -> dict:
     return {}
 
 
-def generate(ctx: Context, ledger: Ledger) -> dict:
+COPY_TRIES = 3  # a copy takes about half a second; a tree saved to all the while is built as it was last read
+
+
+def generate(ctx: Context, ledger: Ledger, before_copy: Callable | None = None) -> dict:
+    """Step 1. `before_copy(ctx)` reads the tree right before each pass that copies it, for the build takes the rest of the setup
+    and what is saved meanwhile isn't in it. It answers with a function that says whether the tree is still that one: when a file
+    was saved while the copy was made, the copy is made again, so what was read is what is built."""
     gen = build.ensure_generator(ctx.paths, ledger)
     keys = envkeys.keys_for(ctx=ctx, gen=lambda: gen)
     opts_file = ctx.gen_state / "options.json"
@@ -167,13 +190,23 @@ def generate(ctx: Context, ledger: Ledger) -> dict:
 
     write_options(keys)
     argv = [str(ctx.worktree), str(ctx.copy), str(ctx.gen_state), "--options", str(opts_file)]
+
+    def copy_tree() -> dict:
+        for _ in range(COPY_TRIES):
+            note_copied(ctx)
+            still = before_copy(ctx) if before_copy is not None else None
+            report = run_pass(gen, "all", argv, "gen-failed")
+            if still is None or still():
+                break
+        return report
+
     scan_report = run_pass(gen, "scan", argv, "scan-failed")
-    report = run_pass(gen, "all", argv, "gen-failed")
+    report = copy_tree()
     after = envkeys.keys_for(ctx=ctx, gen=lambda: gen)
     if after != keys:
         # A first setup: the runtime module (and so which keys it can read) is known only now. Once more, with them.
         write_options(after)
-        report = run_pass(gen, "all", argv, "gen-failed")
+        report = copy_tree()
         keys = after
     out = {"gen": report, "scanMatches": [f"{m['file']}:{m['line']}" for m in scan_report.get("matches", [])],
            "scanMs": scan_report.get("ms"), "envKeys": keys}
@@ -283,13 +316,18 @@ def watch_plan(ctx: Context, pid: int, plan: dict, log: Path, on_kill=None):
                            also_bases=(data.plain_base(ctx.paths.app_home),) if container else ())
 
 
-def component_files(ctx: Context) -> list[str]:
-    """The Swift files the tagger reads: tracked or untracked in the worktree, inside the tag scope."""
+def listed_files(ctx: Context) -> list[str]:
+    """The worktree's files, tracked or untracked, less the ignored ones."""
     r = subprocess.run(["/usr/bin/git", "-C", str(ctx.worktree), "ls-files", "-co", "--exclude-standard", "-z"],
                        capture_output=True, text=True)
+    return [f for f in r.stdout.split("\0") if f]
+
+
+def component_files(ctx: Context) -> list[str]:
+    """The Swift files the tagger reads: tracked or untracked in the worktree, inside the tag scope."""
     scope = json.loads((ctx.gen_state / "options.json").read_text()).get("tagInclude") or []
     prefixes = [g.split("*")[0] for g in scope]
-    return [f for f in r.stdout.split("\0") if f.endswith(".swift") and any(f.startswith(p) for p in prefixes)
+    return [f for f in listed_files(ctx) if f.endswith(".swift") and any(f.startswith(p) for p in prefixes)
             and not any(part.endswith("Tests") or part == "Tests" for part in f.split("/"))]
 
 
@@ -560,8 +598,13 @@ def trust_file(ctx: Context) -> Path:
     return ctx.wt / "trust.json"
 
 
+def injection_log(ctx: Context) -> Path:
+    return ctx.wt / "logs" / "injectionnext.log"
+
+
 def stale_reasons(ctx: Context) -> list[str]:
-    """Stale when any of these changed since the last trusted setup, or InjectionNext is not running (spec 3.1)."""
+    """Stale when any of these changed since the last trusted setup, or InjectionNext is not running, or it runs for another
+    worktree (spec 3.1)."""
     try:
         before = json.loads(trust_file(ctx).read_text())
     except (FileNotFoundError, ValueError):
@@ -570,7 +613,65 @@ def stale_reasons(ctx: Context) -> list[str]:
     out = [k for k in ("branch", "head", "derivedData", "xcode", "injectionNext", "generator", "runtime", "envKeys", "envTaps", "config") if before.get(k) != now[k]]
     if injection.ours(ctx.paths) is None:
         out.append("InjectionNext not running")
+    elif not injection.started_with(ctx.paths, injection_log(ctx)):
+        out.append("InjectionNext runs for another worktree")
     return out
+
+
+SWIFT_CHANGED = "Swift files changed"
+
+
+def swift_files(ctx: Context) -> list[str]:
+    """Every Swift file the copy takes (`CopyPass.all`): what git lists, and what `copy.extra` names."""
+    return sorted({f for f in [*listed_files(ctx), *ctx.config.copy_extra] if f.endswith(".swift")})
+
+
+def hashes(root: Path, rels: list[str]) -> dict[str, str]:
+    """Each file's hash. One that can't be read is left out."""
+    out = {}
+    for rel in rels:
+        with contextlib.suppress(OSError):
+            out[rel] = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+    return out
+
+
+def copied_file(ctx: Context) -> Path:
+    return ctx.wt / "copied-swift.json"
+
+
+def built_file(ctx: Context) -> Path:
+    return ctx.wt / "built-swift.json"
+
+
+def note_copied(ctx: Context) -> None:
+    """Right before the copy is made again: the Swift files as they are now, kept until their build is opened (`note_built`).
+    From here on the copy may not be the last build's, so what that one was made from is forgotten: should this setup fail,
+    the next start builds again."""
+    built_file(ctx).unlink(missing_ok=True)
+    copied_file(ctx).write_text(json.dumps(hashes(ctx.worktree, swift_files(ctx))))
+
+
+def note_built(ctx: Context) -> None:
+    """The build of the copy has opened. Kept: the Swift files `note_copied` read, and the copy's own, which a reload changes.
+    Not before the launch: a build that never opened isn't taken as known (`on_new_build`), so it must not be opened as the
+    last build later."""
+    with contextlib.suppress(OSError, ValueError):  # not recorded, then: the next start builds
+        source = json.loads(copied_file(ctx).read_text())
+        tmp = built_file(ctx).with_suffix(".tmp")
+        tmp.write_text(json.dumps({"source": source, "copy": hashes(ctx.copy, list(source))}))
+        os.replace(tmp, built_file(ctx))
+
+
+def swift_changed(ctx: Context) -> bool:
+    """Whether a start with nothing stale and no app open must build all the same (the user, 24 Dec 2026): the last build that opened isn't known to be made from the Swift files as they are now, or the copy has changed
+    since. Not one of `stale_reasons`: those also stop InjectionNext and clear its state, which this doesn't need, and with
+    the app open its edits are the page's to reload, hold or ask a Rebuild for."""
+    try:
+        built = json.loads(built_file(ctx).read_text())
+    except (OSError, ValueError):
+        return True
+    files = swift_files(ctx)
+    return not files or built != {"source": hashes(ctx.worktree, files), "copy": hashes(ctx.copy, files)}
 
 
 def component_for_proof(ctx: Context) -> str:
@@ -604,11 +705,12 @@ def stop_app(paths: Paths, quit_event, name: str, force: bool = False) -> dict:
 
 def setup(paths: Paths, worktree: Path, *, clean: bool = False, with_injection: bool = True, rebuild: bool = False,
           say=print, quit_event=None, confirmed_large: bool = False, refresh: bool = False,
-          real: bool = False, ask_state=None, force: bool = False) -> tuple[dict, dict | None]:
+          real: bool = False, ask_state=None, force: bool = False, before_copy=None) -> tuple[dict, dict | None]:
     """Setup steps 1 to 12, and once more without the environment taps when the app crashed at launch with them (slice 7
     step 13: Maccy dies with any layer around its tags)."""
     kw = dict(clean=clean, with_injection=with_injection, rebuild=rebuild, say=say, quit_event=quit_event,
-              confirmed_large=confirmed_large, refresh=refresh, real=real, ask_state=ask_state, force=force)
+              confirmed_large=confirmed_large, refresh=refresh, real=real, ask_state=ask_state, force=force,
+              before_copy=before_copy)
     row, app = _setup(paths, worktree, **kw)
     if row["ok"] or app is None or not with_injection:
         return row, app
@@ -627,7 +729,7 @@ def setup(paths: Paths, worktree: Path, *, clean: bool = False, with_injection: 
 
 def _setup(paths: Paths, worktree: Path, *, clean: bool = False, with_injection: bool = True, rebuild: bool = False,
            say=print, quit_event=None, confirmed_large: bool = False, refresh: bool = False,
-           real: bool = False, ask_state=None, force: bool = False) -> tuple[dict, dict | None]:
+           real: bool = False, ask_state=None, force: bool = False, before_copy=None) -> tuple[dict, dict | None]:
     """Setup steps 1 to 12 (step 6 of the plan ran 1, 2, 5 to 9 with `with_injection=False`)."""
     run = Run("refresh" if refresh else "rebuild" if rebuild else "setup", say)
     ledger = Ledger(paths)
@@ -642,13 +744,13 @@ def _setup(paths: Paths, worktree: Path, *, clean: bool = False, with_injection:
         run.steps.append({"step": "stale", "ok": True, "reasons": stale, "s": 0})
         run.step("folders", ensure_folders, ctx, ledger)
         run.built = {"branch": current_branch(ctx.worktree)}  # what the copy is made from, a step before it is made
-        run.step("generate copy", generate, ctx, ledger)  # 1
+        run.step("generate copy", generate, ctx, ledger, before_copy)  # 1
         plan = run.step("copy data", copy_data, ctx, ledger, say, confirmed_large, refresh, real)  # 1, after its checks
         run.step("stop app", stop_app, paths, quit_event, ctx.facts.app_name, force)  # 2
         run.step("end real data", end_real_data, ctx, plan)
         if plan.get("pending"):
             run.step("swap in the new copy", datamode.swap_in, paths, plan, ledger)  # Refresh copy, after step 2
-        in_log = ctx.wt / "logs" / "injectionnext.log"
+        in_log = injection_log(ctx)
         if with_injection and stale:
             run.step("stop InjectionNext", injection.stop, paths, False)  # 3
             run.step("clear stale state", injection.clear_stale, paths, ctx.facts.app_name,
@@ -666,6 +768,7 @@ def _setup(paths: Paths, worktree: Path, *, clean: bool = False, with_injection:
         in_off = injection._size(in_log)
         env = injection.launch_env(paths, ctx.copy, probe) if with_injection else None
         app = run.step("launch", launch, ctx, ledger, plan, injection=env, opened=opened)  # 9
+        note_built(ctx)
         if with_injection:
             run.step("connect", injection.wait_connected, Path(app["log"]), in_log, in_off, app["pid"])  # 10
             run.step("prime", injection.prime, cmds, in_log)
@@ -700,7 +803,7 @@ def relaunch(paths: Paths, worktree: Path, say=print, quit_event=None, ask_state
         plan = run.step("copy data", copy_data, ctx, ledger, say)  # reuses the working copy (F7); rule 16 otherwise
         run.step("stop app", stop_app, paths, quit_event, ctx.facts.app_name, force)
         run.step("end real data", end_real_data, ctx, plan)
-        in_log = ctx.wt / "logs" / "injectionnext.log"
+        in_log = injection_log(ctx)
         probe = paths.run_dir / "probe.txt"
         in_off = injection._size(in_log)
         app = run.step("launch", launch, ctx, ledger, plan, injection=injection.launch_env(paths, ctx.copy, probe),

@@ -33,7 +33,6 @@ class Fake:
             "k3": {"path": "SettingsView.swift", "line": 2, "column": 5, "name": "VStack", "enclosing": "SettingsView.body"},
         }))
         self.c = SimpleNamespace(worktree=root, manifest=manifest, gen_state=gen)
-        self.clock = SimpleNamespace(arm=lambda: None)
         self.live = None
         self.rows = rows
         self.followed = followed

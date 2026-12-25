@@ -1,3 +1,4 @@
+import Design
 import SwiftData
 import SwiftUI
 
@@ -5,6 +6,9 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: [SortDescriptor(\Note.created, order: .reverse)]) private var notes: [Note]
     @State private var selection: Note?
+
+    /// Copied from `NoteMetrics` once, at first use: a new value shows here only when this file reloads too.
+    private static let listInsets = EdgeInsets(top: NoteMetrics.gap, leading: 0, bottom: NoteMetrics.gap, trailing: 0)
 
     private var ordered: [Note] {
         notes.filter(\.pinned) + notes.filter { !$0.pinned }
@@ -16,6 +20,7 @@ struct ContentView: View {
                 NoteRow(note: note)
                     .tag(note)
             }
+            .padding(Self.listInsets)
             .navigationSplitViewColumnWidth(min: 200, ideal: 240)
             .toolbar {
                 ToolbarItem {

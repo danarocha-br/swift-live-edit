@@ -12,7 +12,7 @@
 - a reason (`hint`) on a row the panel can't write here, which keeps "Ask Claude…" (#9 §8).
 
 `spec(edit, value)` turns a checked value into the generator's insert spec (`live-edit-gen splice insert`). Both ends run
-in the helper again at write time (`Edits._edit_insert`), so nothing the page sends is trusted.
+in the helper again at write time (`Edits._check_insert`), so nothing the page sends is trusted.
 
 Its strings are final (step 11's round, 7 Dec 2026).
 """

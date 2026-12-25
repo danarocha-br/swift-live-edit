@@ -372,9 +372,9 @@ details[open] > summary > .disc { transform: rotate(90deg); }
 .result.ok .ico { color: var(--ok); }
 .result.bad { color: var(--bad); }
 .field.writing input { opacity: .6; }
-.field.writing > .result { display: flex; }
-.field.writing > .result::before { content: "Writing…"; color: var(--graphite); }
-.field.writing > .result > * { display: none; }
+.field.writing:not(.just-left) > .result { display: flex; }  /* the click that left it mustn't miss (applyTyped) */
+.field.writing:not(.just-left) > .result::before { content: "Writing…"; color: var(--graphite); }
+.field.writing:not(.just-left) > .result > * { display: none; }
 .field.nudge > .result::before { color: var(--select); font-weight: 600; }
 .flabel.scrub { cursor: ew-resize; user-select: none; touch-action: none; }
 .flabel.scrub .grip { width: 12px; height: 12px; margin-right: 4px; vertical-align: -2px; color: var(--graphite); }

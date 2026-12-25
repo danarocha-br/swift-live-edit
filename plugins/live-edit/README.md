@@ -9,7 +9,7 @@ and it reloads through InjectionNext while the edit is written into the right Sw
 What the plugin needs to know about your app is in `live-edit.json` at the project's root; with none there, `run` works
 one out.
 
-Status: 0.15.1 (21 Dec 2026): v1 (the core loop, Claude turns, the data copy, stop and uninstall, the full Design panel,
+Status: 0.16.0 (24 Dec 2026): v1 (the core loop, Claude turns, the data copy, stop and uninstall, the full Design panel,
 and Review, Undo and Done), the property set of each kind of view, with where each value comes from, written in place,
 the floating-card look of the panel, the "In the app" tile (pictures off by default), and ordinary SwiftUI apps run from a
 short config on a private home folder, which `/swift-live-edit:run` works out and writes after your yes. See `CHANGELOG.md`; the

@@ -11,6 +11,8 @@ from pathlib import Path
 from tests.helper import support  # noqa: F401
 from helper import fields as fields_mod
 from helper import inserts, origins
+from helper.landing import Change
+from tests.helper.landing_support import write_through, writing_landing
 
 GEN = Path(__file__).resolve().parents[2] / "plugins/live-edit/generator/.build/release/live-edit-gen"
 VIEW = "app/Sample.swift"
@@ -99,6 +101,7 @@ class Base(unittest.TestCase):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_text(text)
         self.cx = FakeCx()
+        self.landing = writing_landing(self.root, GEN)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -117,17 +120,18 @@ class Base(unittest.TestCase):
         return answer, {p["prop"]: p for p in answer["props"]}
 
     def write(self, line, column, row, value, op="insert"):
-        """The spec as `Edits._edit_insert` builds it, written by the generator; the file's new text."""
+        """The spec as `Edits.edit`'s checks build it, landed (`landing.py`); the file's new text."""
         if op == "insert":
             self.assertIsNone(fields_mod.allowed(row["edit"], value))
             spec, why = inserts.spec(row["edit"], value)
             self.assertIsNone(why)
             spec.update(expectChain=row["edit"]["chain"], fontModifiers=row["edit"]["fontModifiers"])
+            change = Change.insert(VIEW, f"{line}:{column}", spec,
+                                   {"field": row["edit"]["field"], "from": inserts.NONE, "to": value})
         else:
-            spec = row["reset"]["spec"]
-        out = self.gen(op, "clean", str(self.root / VIEW), f"{line}:{column}", json.dumps(spec))
-        self.assertTrue(out.get("ok"), out)
-        return (self.root / VIEW).read_text()
+            change = Change.remove(VIEW, f"{line}:{column}", row["reset"]["spec"],
+                                   {"field": row["reset"]["field"], "from": row["reset"]["expect"], "to": inserts.NONE})
+        return write_through(self.landing, change)
 
 
 class Inserts(Base):

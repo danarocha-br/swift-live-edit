@@ -16,7 +16,7 @@
   and the files that touched it). The run id is kept in `state/images/current` and lasts until Done (`close`), across
   `/swift-live-edit:run`s and helper restarts, as the review record does (rule 36); a run with no session open starts fresh.
 - **Panel edits** get images too (step 4): the before just before the write, the after once the edit has reloaded (a metric:
-  after the last reader, H10), taken off the panel's answer path. An edit held for a Rebuild gets its after at the next batch
+  after the last reader, H10), taken off the panel's answer path. An edit waiting for a Rebuild gets its after at the next batch
   that touches the screen.
 - **Undone edits** (finding #6): the review lists, under each screen, only the files still in the session; a screen none of
   whose files is left is not shown (its images stay on disk until Done, so a redo keeps the oldest before).
@@ -230,7 +230,7 @@ class Images:
         """The files that could have changed this screen: its own tags' files, and any file that draws no view."""
         return sorted(f for f in files if f in screen_files or (drawing is not None and f not in drawing))
 
-    # MARK: around a batch (called by the apply queue's worker)
+    # MARK: around a batch (called by the apply queue's worker; for an Undo, in its turn under `Edits.lock`)
 
     def before(self, files: list[str]) -> dict | None:
         self.sync()
@@ -330,7 +330,8 @@ class Images:
             self.pending = None  # the queue's own pair is not this one
 
     def panel_after(self, files: list[str], row: dict, pending: dict | None) -> None:
-        """After the panel's answer has gone: the edit has reloaded (or not); a held edit waits for its Rebuild."""
+        """After the panel's answer has gone: the edit has reloaded (or not); an edit that waits for a Rebuild is not reloaded yet."""
+        # `held` and `held-turn` are the rows' written words (rule 64): a Rebuild is awaited, or Claude's turn.
         if pending is None or row.get("result") in ("held", "held-turn") or not row.get("writtenAt"):
             return
 

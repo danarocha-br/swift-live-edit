@@ -232,7 +232,8 @@ class Onboard(Scratched):
                 "import SwiftUI\n\n@main\nstruct OrdinaryApp: App {\n    var body: some Scene {\n        WindowGroup {\n"
                 "            ContentView()\n        }\n    }\n}\n")
             (folder / "Ordinary/ContentView.swift").write_text(
-                "import SwiftUI\n\nstruct ContentView: View {\n    var body: some View { Text(\"a\") }\n}\n")
+                # The packages stay linked, so the app still imports `Design`: else the runtime has no module to go in.
+                "import Design\nimport SwiftUI\n\nstruct ContentView: View {\n    var body: some View { Text(\"a\") }\n}\n")
 
         def writing(code):
             def edit(folder):
@@ -821,7 +822,8 @@ class Refusals(Scratched):
             for path in (folder / "Ordinary").glob("*.swift"):
                 path.unlink()
             (folder / sample_app.APP).write_text(
-                "import CloudKit\nimport SwiftUI\n\n@main\nstruct OrdinaryApp: App {\n    let box = CKContainer.default()\n"
+                # The packages stay linked, so the app still imports `Design`: else the runtime has no module to go in.
+                "import CloudKit\nimport Design\nimport SwiftUI\n\n@main\nstruct OrdinaryApp: App {\n    let box = CKContainer.default()\n"
                 "    var body: some Scene {\n        WindowGroup {\n            Text(\"a\")\n        }\n    }\n}\n")
 
         folder = self.app(edit=cloud_only)

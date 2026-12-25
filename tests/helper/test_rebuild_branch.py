@@ -2,6 +2,7 @@
 a later step (the prime) failed. Before, a failed prime left "The branch changed … Editing is off until you rebuild" up on
 the branch it had just built, and switching back gave the same line the other way round."""
 
+import json
 import subprocess
 import tempfile
 import threading
@@ -64,7 +65,7 @@ class FakeEdits:
         return self.lock
 
     def run_setup(self, out: dict) -> dict:
-        """What daemon.Helper.run_setup does at its end (tested on its own below)."""
+        """What daemon.Helper._run_setup does at its end (tested on its own below)."""
         if self.h.on_new_build and out.get("built") and setup.launched(out):
             self.h.on_new_build(out)
         return out
@@ -72,7 +73,9 @@ class FakeEdits:
     def ctx(self):
         return SimpleNamespace(copy=Path("/nowhere/copy"))
 
-    def reread_tree(self, ctx):
+    built_ctx = ctx
+
+    def tree_as_built(self, ctx):
         self.reread += 1
 
 
@@ -144,6 +147,30 @@ class RebuildAfterABranchSwitch(unittest.TestCase):
         self.assertIsNotNone(r.branch.readonly)
 
 
+    def test_a_rebuild_keeps_the_held_key_for_the_files_waiting_for_it(self):
+        """Step 7 renamed `routes.held` to `needs_rebuild`. Written out, the word stays (rule 64): `rebuilding["held"]`, the
+        Rebuild's row in `edits.jsonl` and the status answer's `held`, which `tools/queue-check` reads."""
+        out = {"ok": True, "built": {"branch": "scratch"},
+               "steps": [{"step": "build", "ok": True}, {"step": "launch", "ok": True}, {"step": "prime", "ok": True}]}
+        r = self.routes(out)
+        r.needs_rebuild["Sources/View.swift"] = "a stored property was added"
+        seen = {}
+        inner = r.e.h.run_setup
+
+        def run_setup(*a, **k):
+            seen["rebuilding"] = dict(r.rebuilding)
+            seen["status"] = r.status()["held"]
+            return inner(*a, **k)
+
+        r.e.h.run_setup = run_setup
+        row = self.run_rebuild(r)
+        self.assertEqual(seen["rebuilding"]["held"], ["Sources/View.swift"])
+        self.assertEqual(seen["status"], {"Sources/View.swift": "a stored property was added"})
+        self.assertEqual(row["held"], ["Sources/View.swift"])
+        written = json.loads((Path(self.tmp.name) / "state" / "edits.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(written["held"], ["Sources/View.swift"])
+        self.assertEqual(r.status()["held"], {})  # the new build took them
+
     def test_a_rebuild_that_passes_turns_editing_back_on(self):
         out = {"ok": True, "built": {"branch": "scratch"},
                "steps": [{"step": "build", "ok": True}, {"step": "launch", "ok": True}, {"step": "prime", "ok": True}]}
@@ -176,6 +203,7 @@ class RunSetupResetsTheBaseline(unittest.TestCase):
         with mock.patch.object(daemon.appctl, "running", lambda paths: None), \
                 mock.patch.object(daemon.setup_mod, "read_config", lambda paths, wt: None), \
                 mock.patch.object(daemon.setup_mod, "stale_reasons", lambda ctx: stale or []), \
+                mock.patch.object(daemon.setup_mod, "swift_changed", lambda ctx: False), \
                 mock.patch.object(daemon.setup_mod, "setup", lambda *a, **k: (row, None)), \
                 mock.patch.object(daemon.setup_mod, "relaunch", lambda *a, **k: ({"ok": True, "kind": "relaunch",
                                                                                   "steps": [{"step": "launch", "ok": True}]}, None)):
@@ -211,7 +239,7 @@ if __name__ == "__main__":
 
 
 class CliSetupHoldsTheCopy(unittest.TestCase):
-    """Code review of 9b: the resets after a new build (the apply queue's files, the tree, held edits) ran without the
+    """Code review of 9b: the resets after a new build (the apply queue's files, the tree, the edits waiting for a Rebuild) ran without the
     lock the page's Rebuild holds when `swift-live-edit rebuild` or a stale `start` asked for the setup."""
 
     setUp = RunSetupResetsTheBaseline.setUp

@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.16.0 (24 Dec 2026)
+
+Slice 11 (Landing): every change now lands the same way, whether it comes from the panel, an insert or `Reset to default`,
+a metric, Claude's turn, your own save or Undo. Where one of them did less than the others, or did it differently, it now
+does what they do. Also the fixes found on the way.
+
+- **A metric edit waits whole for a Rebuild.** If the metric's own file, or a file that reads it, is already waiting for
+  one, nothing reloads, and the line says why, naming the waiting file when it isn't the metric's own. Before, it reloaded
+  anyway. Undo of a metric edit does the same.
+- **A file Claude is working on waits for Claude.** When Claude's turn holds a file that reads the metric, that file reloads
+  when Claude finishes and the others reload now. Before, it reloaded with Claude's half-written text.
+- **Undo reloads the files that read a metric,** as the edit did. It also waits its turn behind anything already on its way,
+  and shows the value early only where a panel edit would. Its lines in the Write log say "after the undo", not "after a
+  change outside the panel".
+- **A metric edit starts the screen again when it needs to,** like any other edit. Before, it never did.
+- **A change the running app is too old for now says "Needs a rebuild" everywhere.** When a symbol the change needs isn't
+  there yet, a panel edit, an insert, `Reset to default` and a metric edit now ask for a Rebuild, as Claude's changes, your
+  saves and Undo already did. Before, some of them only said the file didn't reload, with the compiler's words.
+- **A file that keeps a copy of a value reloads with it.** A stored `static let` in another file that copied the value now
+  reloads after a panel edit, an insert and `Reset to default` too; before, they ignored it. After Claude's change, your
+  save or an Undo, that file no longer ends as a failed reload.
+- **A metric edit says how soon the value showed.** Where the value shows before the reload, its line now says
+  "applied in … s", as a panel edit's does.
+- A metric's line no longer says a file "reads `None`".
+
+Fixes:
+
+- **A switch to another worktree no longer loads the first worktree's files into the app,** which could crash it while it
+  opened. A switch now restarts InjectionNext and runs a full setup, so it takes longer: in the sample app, six of eight
+  switches took 15–18 s, and two took 44 s, when InjectionNext needed another try. If inherited rows say "The panel can't
+  trace inherited values in this app" after you hit this crash, delete `envtaps.json` from that worktree's folder in
+  `~/Library/Application Support/swift-live-edit/worktrees/` and start again.
+- **A value you type is applied when you leave its field,** not only when you press Return. Before, clicking away left the
+  new value in the field without writing it, and a click on the field's name threw it away. Esc still puts the old value
+  back. Switching to another window keeps what you typed and writes nothing. Undo waits for an edit
+  that's still on its way.
+- **A value typed while another edit adds a modifier goes to its own field.** Before, it could go to another field with the
+  same value (a second padding, say), and text you were still typing was lost when the rows were drawn again. When
+  Swift Live Edit can't tell which field it was, it writes nothing and says so.
+- **Clicking or dragging a changed field's name no longer jumps to Changes.** Only its Δ does.
+- **A file saved during a Rebuild is no longer lost.** Before, the app could also crash later. A file is now checked right
+  before it reloads: a saved change that needs a Rebuild is left for one.
+- **A file saved during the first build of a worktree is no longer lost,** or during a switch to another worktree. It's now
+  picked up as a change, also when something fails right after the build ends (a half-saved `live-edit.json`, say).
+- **`start` no longer opens the last build when Swift files have changed since it.** It builds again, and it does too after
+  a new build that failed or never opened.
+- **A layout save made just before a Rebuild from chat no longer leads to a needless "Needs a rebuild".**
+- **A file a Rebuild built during Claude's turn no longer asks for another Rebuild** when Claude finishes (a new `@State`,
+  say). A change of Claude's still waiting when the Rebuild ended is no longer dropped.
+- **A file saved outside Swift Live Edit's copy no longer fails a reload** or asks for a Rebuild (another project under
+  `~/Library/Developer`, say).
+- **A moved or copied project folder no longer leaves the panel's rows locked** on "Still reading the project…".
+- **An app with one local package** no longer gets every package name read-only.
+- **Undo stays when a Claude step puts one file back and changes another,** for the changed one.
+- **Files put back while Swift Live Edit was stopped** (with `git checkout`, say) no longer take the next step's Undo and its
+  place in Changes.
+- **"The rebuild failed: …" goes once a later Rebuild works,** and only the newest failure shows.
+- **The outline follows a `List` row** after an edit or an Undo.
+- **The helper uses far less of your Mac while nothing happens** (about 17% of a core down to under 1%, on a large app). It now
+  reads the project only after a change, so a few things are noticed a little later:
+  - within 30 seconds, or at your next Swift change: a second project or a workspace, a package's target folder or a path
+    `live-edit.json` names that comes or goes, and the manifest of a package only another package names;
+  - within 2 seconds: Swift files that changed because a folder above them was swapped for another.
+
 ## 0.15.1 (21 Dec 2026)
 
 Small things from the 0.15.0 test.

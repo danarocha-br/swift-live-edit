@@ -95,6 +95,7 @@ class OtherProjectTests(unittest.TestCase):
         self.h.app["conn"] = None
         with mock.patch.object(daemon.appctl, "running", lambda paths: None), \
                 mock.patch.object(daemon.setup_mod, "stale_reasons", lambda ctx: []), \
+                mock.patch.object(daemon.setup_mod, "swift_changed", lambda ctx: False), \
                 mock.patch.object(daemon.setup_mod, "relaunch", lambda *a, **k: ({"ok": True, "kind": "relaunch"}, None)):
             reply = self.ctl({"type": "run", "worktree": str(self.b)})
         self.assertEqual((reply["ok"], reply["kind"]), (True, "relaunch"))

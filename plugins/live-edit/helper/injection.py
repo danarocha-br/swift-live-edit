@@ -47,6 +47,13 @@ def _text(path: Path, offset: int = 0) -> str:
         return ""
 
 
+def _bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
 def _size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -74,6 +81,16 @@ def ours(paths: Paths) -> int | None:
         return None
     cmd = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
     return pid if str(pins.app_path(paths)) in cmd else None
+
+
+def started_with(paths: Paths, log: Path) -> bool:
+    """Whether the InjectionNext on record was started with this log, which is its worktree's own. One started for another
+    worktree can't serve this one: when this worktree's app connects, it replays the saves in the other worktree's copy and
+    loads those files into the app."""
+    try:
+        return json.loads(pid_file(paths).read_text()).get("log") == str(log)
+    except (FileNotFoundError, ValueError):
+        return False
 
 
 def stop(paths: Paths, app_running: bool) -> dict:
@@ -312,8 +329,67 @@ def prime(commands, in_log: Path) -> dict:
     return {"logPathS": round(time.time() - t0, 2), "rounds": rounds, "seenIn": seen["where"], "savedReset": reset, **out}
 
 
-def outcome(app_log: Path, off: int) -> dict:
-    t = _text(app_log, off)
+# The two lines that say which file InjectionNext failed on, by its whole path. "Injection failed" and "Injection could not
+# load" name no file, and "dlopen failed" names the library it made. A compiler's ": error:" line names the file the error is
+# in, which needn't be the one being reloaded, so it isn't told apart: an outside file InjectionNext has a command for and
+# can't compile still counts.
+NO_COMMAND = re.compile(r"Could not locate command for (/.*?)\. Try editing a file")
+NO_LOG_LINE = re.compile(r'Log scanning failed: .*" (?:-primary-file|-c) (/.*?) "')
+LOCATE, SCAN = b"Could not locate", b"Log scanning failed"  # how those two begin
+CUT_LINE_S = 0.1  # how long the end of a line the app is still writing may take
+
+
+def _outside(path: str, copy: Path) -> bool:
+    """`path` is clearly not in the tagged copy: no folder above it is the copy, as written or once its symlinks are
+    followed. Folders are compared as the disk knows them (InjectionNext names real paths). When the copy can't be read,
+    nothing is outside."""
+    try:
+        here = os.stat(copy)
+    except OSError:
+        return False
+    for folder in {*Path(path).parents, *Path(os.path.realpath(path)).parents}:
+        try:
+            if os.path.samestat(os.stat(folder), here):
+                return False
+        except OSError:
+            continue  # gone since: the folders above it still say
+    return True
+
+
+def own_log(app_log: Path, off: int, copy: Path) -> str:
+    """What the app's log got after byte `off`, without InjectionNext's failures on files outside the tagged copy.
+
+    It watches all of `~/Library/Developer`, so it also tries the Swift files other programs save there. For one it has no
+    compile command for, it writes "Log scanning failed" and "Could not locate command", which name the file, then
+    "Injection failed", which names none. It compiles one file at a time, so that last line belongs to the attempt before
+    it: it goes with an outside file's lines unless another attempt began in between. Any other line stays, so a failure
+    that can't be told to be another file's still counts."""
+    data = _bytes(app_log)
+    if any(name in data[data.rfind(b"\n") + 1:] for name in (LOCATE, SCAN)):  # its path may not be all there yet
+        time.sleep(CUT_LINE_S)
+        data = _bytes(app_log)
+    # Read from the last named file before `off`: `off` can fall between its line and its "Injection failed".
+    line_end = data.find(b"\n", off)
+    named = data.rfind(LOCATE, 0, len(data) if line_end < 0 else line_end)
+    at = data.rfind(b"\n", 0, off if named < 0 else min(named, off)) + 1
+    kept, theirs = [], False  # `theirs`: the next "Injection failed" ends an outside file's attempt
+    for raw in data[at:].split(b"\n"):
+        line = raw.decode(errors="ignore")
+        m = NO_COMMAND.search(line) or NO_LOG_LINE.search(line)
+        if m:
+            drop = theirs = _outside(re.sub(r"\\+(.)", r"\1", m.group(1)), copy)  # the scan's path is escaped for the shell
+        else:
+            drop = theirs and "Injection failed" in line
+            if drop or "Recompiling" in line or "Could not locate" in line:
+                theirs = False
+        if not drop and at + len(raw) >= off:
+            kept.append(raw[max(0, off - at):].decode(errors="ignore"))
+        at += len(raw) + 1
+    return "\n".join(kept)
+
+
+def outcome(app_log: Path, off: int, copy: Path) -> dict:
+    t = own_log(app_log, off, copy)
     m = re.findall(r"Rebound (\d+) symbols", t)
     errors = [l.strip()[:200] for l in t.split("\n")
               if re.search(r"error:|Could not locate|symbol not found|No symbols replaced|Logs dir not|failed", l)][:4]
@@ -357,7 +433,7 @@ def proof(copy: Path, runtime_folder: str, component_rel: str, app_log: Path, pr
     _edit(probe_src, "marker=base", f"marker={stamp}")
     seen = wait(lambda: "Recompiling" in _text(app_log, first_off), 5)
     took = wait(lambda: f"marker={stamp}" in _text(probe), 90) if seen is not None else None
-    first = {**outcome(app_log, first_off), "recompilingS": None if seen is None else round(seen, 2), "ignored": seen is None}
+    first = {**outcome(app_log, first_off, copy), "recompilingS": None if seen is None else round(seen, 2), "ignored": seen is None}
     retried = False
     if took is None:
         retried = True
@@ -365,7 +441,7 @@ def proof(copy: Path, runtime_folder: str, component_rel: str, app_log: Path, pr
         stamp += "b"
         if wait(lambda: f"marker={stamp}" in _text(probe), 90) is None:
             _edit(probe_src, f"marker={stamp}", "marker=base")
-            raise RuntimeError("no edit reached the screen: " + json.dumps(outcome(app_log, first_off)))
+            raise RuntimeError("no edit reached the screen: " + json.dumps(outcome(app_log, first_off, copy)))
     screen_s = time.time() - t
     restore_off = _size(app_log)
     _edit(probe_src, f"marker={stamp}", "marker=base")
@@ -380,8 +456,8 @@ def proof(copy: Path, runtime_folder: str, component_rel: str, app_log: Path, pr
         path.write_text(body + "\n// live-edit proof\n" if change == "add" else body.replace("\n// live-edit proof\n", ""))
         nudge(path, app_log, off)
         ok = wait(lambda: _text(app_log).count("[live-edit] injected") > n0
-                  or re.search(r"error:|symbol not found|Could not locate", _text(app_log, off)), 90)
-        comp[change] = {"s": None if ok is None else round(ok, 2), **outcome(app_log, off)}
+                  or re.search(r"error:|symbol not found|Could not locate", own_log(app_log, off, copy)), 90)
+        comp[change] = {"s": None if ok is None else round(ok, 2), **outcome(app_log, off, copy)}
     if any(c["s"] is None or c["errors"] or not c["rebound"] for c in comp.values()):
         raise RuntimeError("the component didn't reload cleanly: " + json.dumps(comp))
     return {"firstSaveReachedScreen": not retried, "screenS": round(screen_s, 2), "firstSave": first,

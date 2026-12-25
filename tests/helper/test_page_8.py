@@ -361,7 +361,7 @@ class RowsInTiles(unittest.TestCase):
 
     def test_the_slow_answer_draws_the_line_then_quiet_bars(self):
         load = js_function("loadFields")
-        self.assertIn("let P = await Promise.race([propsP, new Promise(res => setTimeout(() => res(WAITING), 0))]), keep = null;", load)
+        self.assertIn("let P = await Promise.race([propsP, new Promise(res => setTimeout(() => res(WAITING), 0))]);", load)
         self.assertIn("drawWaiting(sel, F, r);", load)
         self.assertIn("keep = focusOf(F);", load)
         self.assertIn("if (keep) restoreFocus(F, keep);", load)

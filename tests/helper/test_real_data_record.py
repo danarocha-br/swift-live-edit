@@ -13,7 +13,8 @@ from tests.helper import support  # noqa: F401
 from tests.helper import test_failed_setup_real_data as failed
 from tests.helper.test_failed_setup_real_data import CLONE, NEW_PID, PID
 from tests.helper.test_rebuild_branch import FakeEdits
-from helper import appctl, daemon, datamode, edits as edits_mod, reasons
+from helper import appctl, daemon, datamode, reasons
+from helper.landing import Landing
 from helper.routes import Notices, Routes
 
 
@@ -136,10 +137,11 @@ class DataCodeChangeAndTheAppWontQuit(Routed):
 
     def test_no_reload_and_no_live_value_reaches_the_app(self):
         self.change()
-        regenerate = mock.Mock()
-        out = edits_mod.Edits.reload(SimpleNamespace(h=self.h, regenerate=regenerate), None, "App/View.swift", 1, {}, {}, 0.0)
+        inject = mock.Mock()
+        landing = Landing(self.h, None, data_guard=None, classify=None, inject=inject, app=None)
+        out = landing._reload(None, "App/View.swift", 1, {}, {}, 0.0)
         self.assertIn("nothing is applied to it until it closes", out["result"])
-        regenerate.assert_not_called()  # InjectionNext reloads whatever is saved into the copy
+        inject.regenerate.assert_not_called()  # InjectionNext reloads whatever is saved into the copy
         for cmd in ("live", "liveClear", "reset"):  # a value set before stays as it was, too
             self.assertIn("still on your real data", self.h.ask_app(cmd)["error"], cmd)
         self.assertEqual(self.h.ask_app("insp state")["error"], "app not connected", "a look at the app was refused too")

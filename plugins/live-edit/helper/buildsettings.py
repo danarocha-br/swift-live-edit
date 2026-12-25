@@ -254,6 +254,13 @@ def key_for(project: Path, root: Path) -> dict:
     return {"format": FORMAT, "project": str(project), "pbx": stamp(pbx) if pbx.exists() else None, "configs": configs}
 
 
+def config_files(project: Path, root: Path) -> list[Path]:
+    """The `.xcconfig` files the project file names: those that are there, and where the missing ones
+    `named_configs` can follow would be."""
+    text, there = _project_files(project, root)
+    return [*there, *(p for p in named_configs(text, project.parent) if p not in there)]
+
+
 class Cache:
     """One file of answers, for one clone. `before_write` is told the path before it is created (the ledger's record)."""
 
@@ -330,9 +337,13 @@ def targets(project: Path, root: Path, cache: Cache | None = None, run: Callable
 # MARK: Which target is the app
 
 
+def scheme_file(project: Path, scheme: str) -> Path:
+    return project / "xcshareddata" / "xcschemes" / f"{scheme}.xcscheme"
+
+
 def _scheme_text(project: Path, scheme: str) -> str:
     try:
-        return (project / "xcshareddata" / "xcschemes" / f"{scheme}.xcscheme").read_text(encoding="utf-8", errors="replace")
+        return scheme_file(project, scheme).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
 

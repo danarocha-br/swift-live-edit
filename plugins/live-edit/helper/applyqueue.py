@@ -8,6 +8,8 @@ edits. (Named `applyqueue`, not `queue`, so it can never shadow the standard lib
   one save-all or one turn are applied as one batch, in module order, rather than in the order the watcher happened to see them.
 - **Order.** Items carry an epoch. A panel edit goes behind everything already waiting (it opens a new epoch); within an epoch,
   files go lower modules first (a module before the modules that import it, the app target last), then by arrival.
+- **What a new build has.** A Rebuild takes what waits. What a turn holds or released stays, for its Changes step: `old` is
+  still the text from before the turn, and `built` is the text the new build has, where the route starts (`new_build`).
 - **One at a time.** The worker holds `Edits.lock` while it applies an item, as Rebuild does, so nothing else writes the copy.
 """
 from __future__ import annotations
@@ -83,7 +85,7 @@ class ApplyQueue:
     def __init__(self, edits):
         self.e = edits
         self.cv = threading.Condition()
-        self.files: dict[str, dict] = {}  # rel -> {rel, old, new, epoch, seq, at}
+        self.files: dict[str, dict] = {}  # rel -> {rel, old, new, epoch, seq, at, built?, releasedBy?}
         self.panels: list[dict] = []
         self.epoch = 0
         self.seq = 0
@@ -91,7 +93,9 @@ class ApplyQueue:
         self.first_add = 0.0
         self.order = ModuleOrder()
         self.busy: dict | None = None  # what the worker is applying now
-        self.held: dict[str, dict] = {}  # rel -> {rel, old, new, at, ...}: changes kept out of the copy while a turn is open
+        self.taken: list[dict] = []  # the worker's batch while it waits for `Edits.lock`: a new build can still come first
+        # rel -> {rel, old, new, at, built?, ...}: changes kept out of the copy while a turn is open
+        self.held: dict[str, dict] = {}
         self.after: dict[str, dict] = {}  # the separate list: changes seen while a turn's batch is closing (spec 6.9)
         self.hold_mode = lambda: None  # set by turns: "held" while the turn is open, "after" while closing (rule 10)
         self.tracked: dict[int, dict] = {}  # epoch -> a frozen batch someone waits on (the Stop hook)
@@ -100,6 +104,7 @@ class ApplyQueue:
         self.after_batch = None  # callable(files, row), set by images: the after-image
         self.after_files = None  # callable(entries, row), set by review: a turn's batch becomes a Claude step (plan 6 step 2)
         self.turn_of = lambda: None  # set by review: the turn number a release from the held list belongs to
+        self.drops = 0  # how many new builds took what was waiting (`drop_files`)
         self.apply_delay_s = 0.0  # dev only (LIVE_EDIT_DEV=1): the next tracked batch waits this long first
         self.longest_wait_s = 0.0
         threading.Thread(target=self._worker, name="apply-queue", daemon=True).start()
@@ -174,8 +179,10 @@ class ApplyQueue:
         for rel, h in source.items():
             waiting = self.files.pop(rel, None)
             self.seq += 1
-            self.files[rel] = {**h, "old": waiting["old"] if waiting else h["old"], "epoch": self.epoch, "seq": self.seq,
-                               "releasedBy": why, "turn": turn}
+            first = waiting or h
+            sides = {k: first[k] for k in ("old", "built") if k in first}
+            self.files[rel] = {**{k: v for k, v in h.items() if k != "built"}, **sides, "epoch": self.epoch,
+                               "seq": self.seq, "releasedBy": why, "turn": turn}
             rels.append(rel)
         record = {"epoch": self.epoch, "files": sorted(rels), "why": why, "at": now, "event": threading.Event(),
                   "lock": threading.Lock(), "row": None, "error": None}
@@ -217,12 +224,34 @@ class ApplyQueue:
             return moved
 
     def drop_files(self) -> int:
-        """After a Rebuild: the copy was made from the tree as it is, so waiting file changes are moot."""
+        """After a new build: what was waiting is moot, a batch the worker had already taken and that waited for
+        `Edits.lock` too. A change is either in the build, or was saved after its copy was made and is seen again at the
+        watcher's next look (`Edits.tree_as_built`, which runs after this, so what that look adds isn't dropped). A batch a
+        turn released stays: a Stop may wait for it, and it is a Changes step (`new_build` says what of it is built)."""
         with self.cv:
-            n = len(self.files)
-            self.files.clear()
-            self.first_add = 0.0
+            kept = {rel: f for rel, f in self.files.items() if "releasedBy" in f}
+            n = len(self.files) - len(kept)
+            self.drops += 1
+            self.files = kept
+            if not kept:
+                self.first_add = 0.0
             return n
+
+    def new_build(self, known: dict, on_disk) -> list[str]:
+        """The app now runs a build of `known` (rel -> text), and the watcher compares with it from here on. For every change
+        a turn holds or released, that is where the route starts (`built`). Its `new` stays only if it was seen after the
+        copy was made: not the built text, and still what `on_disk(rel)` reads. Those files are returned. Any other `new` is
+        the built text: a save the watcher had not seen is in the build, and a later one is found at its next look."""
+        later = []
+        with self.cv:
+            released = [f for f in [*self.files.values(), *self.taken] if "releasedBy" in f]
+            for f in [*self.held.values(), *self.after.values(), *released]:
+                f["built"] = known.get(f["rel"])
+                if f["new"] != f["built"] and on_disk(f["rel"]) == f["new"]:
+                    later.append(f["rel"])
+                else:
+                    f["new"] = f["built"]
+        return later
 
     def status(self) -> dict:
         with self.cv:
@@ -260,8 +289,9 @@ class ApplyQueue:
         batch.sort(key=lambda f: (self.order.rank(f["rel"]), f["seq"]))
         return ("files", batch)
 
-    def _around(self, fn, *args) -> None:
-        """The image hooks never stop a batch."""
+    def around(self, fn, *args) -> None:
+        """A batch hook (`before_batch`, `after_batch`, `after_files`): it never stops a batch. Also run by an Undo, which
+        lands as a panel edit does (slice 11 step 3) but is seen as a batch."""
         if fn is None:
             return
         try:
@@ -277,6 +307,8 @@ class ApplyQueue:
                     self.cv.wait(0.05)
                     item = self._next()
                 kind, payload = item
+                self.taken = payload if kind == "files" else []
+                drops = self.drops
                 self.busy = {"kind": kind, "files": [f["rel"] for f in payload] if kind == "files" else None,
                              "rel": payload.get("rel") if kind == "panel" else None, "since": time.time()}
             try:
@@ -299,13 +331,17 @@ class ApplyQueue:
                             record["applyDelayS"] = delay
                             time.sleep(delay)
                         files = [f["rel"] for f in payload]
-                        self._around(self.before_batch, files)
+                        self.around(self.before_batch, files)
                         with self.e.lock:
+                            with self.cv:
+                                self.taken = []  # no new build can come before it now
+                            if self.drops != drops and not any("releasedBy" in f for f in payload):
+                                continue  # a new build came first (`drop_files`); a turn's files still get their Changes step
                             row = self.e.apply_files(payload)
                         if record is not None:
                             record["row"] = row
-                        self._around(self.after_batch, files, row)
-                        self._around(self.after_files, payload, row)
+                        self.around(self.after_batch, files, row)
+                        self.around(self.after_files, payload, row)
                     except Exception as e:  # noqa: BLE001
                         if record is not None:
                             record["error"] = f"{type(e).__name__}: {e}"
@@ -325,4 +361,4 @@ class ApplyQueue:
                 self.e.h.log("apply_queue_error", error=f"{type(e).__name__}: {e}")
             finally:
                 with self.cv:
-                    self.busy = None
+                    self.busy, self.taken = None, []

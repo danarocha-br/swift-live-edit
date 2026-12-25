@@ -4,16 +4,16 @@ uninstall by name. No app."""
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 from tests.helper import support  # noqa: F401
-from tests.helper.test_queue import wait_for
+from tests.helper.landing_support import AppRecorder, FakeInjection, FixedRoute, FixedScan
 from helper import review as review_mod
 from helper import undo as undo_mod
 from helper.applyqueue import ApplyQueue
+from helper.landing import Landing
 from helper.ledger import Ledger, ensure_state_folders
 from helper.paths import Paths
 from helper.undo import CHANGED_SINCE, NOTHING, REF_PREFIX, TURN_OPEN
@@ -22,23 +22,28 @@ A, B = "Sources/A.swift", "Sources/B.swift"
 
 
 class FakeEdits:
-    def __init__(self, repo: Path):
-        self.c = SimpleNamespace(worktree=repo, facts=SimpleNamespace(packages=[]))
+    """`Edits` as far as an Undo reaches it. The Undo itself lands through the real `Landing` (`setUp` makes it), on the
+    stand-ins `test_landing` uses: no generator, no app."""
+    def __init__(self, repo: Path, copy: Path):
+        self.c = SimpleNamespace(worktree=repo, copy=copy, facts=SimpleNamespace(packages=[]))
         self.lock = threading.Lock()
         self.tree_lock = threading.Lock()
         self.known: dict = {}
         self.mtimes: dict = {}
         self.lines: list = []
-        self.applied: list = []
         self.open = False
         self.h = SimpleNamespace(log=lambda *a, **k: None)
+        self.routes = self.live = None
+        self.landing = None
+
+    def origin_count(self, ctx, name, rel=None, line=None):
+        return None, None
+
+    def rebuild_waiting(self) -> bool:
+        return False
 
     def ctx(self):
         return self.c
-
-    def apply_files(self, items):
-        self.applied += [(i["rel"], i["new"]) for i in items]
-        return {"ok": True}
 
     def turn_open(self):
         return self.open
@@ -61,12 +66,17 @@ class Base(unittest.TestCase):
         self.git("add", B)  # something staged by the user: the index must keep it
         self.paths = Paths(home=root, plugin_data=root / "data")
         ensure_state_folders(self.paths)
-        self.edits = FakeEdits(self.repo)
+        self.copy = root / "copy"
+        self.copy.mkdir()
+        self.edits = FakeEdits(self.repo, self.copy)
         self.q = ApplyQueue(self.edits)
         self.edits.queue = self.q
         self.h = SimpleNamespace(paths=self.paths, worktree=self.repo, edits=self.edits, log=lambda *a, **k: None,
-                                 status=lambda: {})
+                                 status=lambda: {}, app_rec=None)
         self.edits.h = self.h
+        self.inject = FakeInjection(root, self.copy, self.repo)
+        self.edits.landing = Landing(self.h, self.edits, data_guard=FixedScan(), classify=FixedRoute(),
+                                     inject=self.inject, app=AppRecorder())
         web = SimpleNamespace(routes={})
         self.review = review_mod.install(self.h, web)
         self.undo = undo_mod.install(self.h, web)
@@ -118,7 +128,7 @@ class UndoTests(Base):
         self.assertTrue(r["ok"], r)
         self.assertEqual((self.repo / A).read_text(), "one\ntwo\n")
         self.assertEqual(self.users(), before)
-        self.assertTrue(wait_for(lambda: (A, "one\ntwo\n") in self.edits.applied))  # handed to the queue: it reloads
+        self.assertEqual((self.inject.reloads, (self.copy / A).read_text()), ([A], "one\ntwo\n"))  # it reloaded
         self.assertEqual(self.review.steps(), [])  # the step left the review
         self.assertEqual(self.review.outside_files(), set())  # an undo is not drift
 
@@ -178,6 +188,24 @@ class UndoTests(Base):
         (self.repo / "Sources/New.swift").write_text("struct New { var x = 1 }\n")
         self.assertFalse(self.undo.undo()["ok"])
         self.assertTrue((self.repo / "Sources/New.swift").exists())
+
+    def test_the_row_says_how_long_the_undo_waited_in_the_queue(self):
+        self.hand(A, "two", "TWO")
+        rows = []
+        real = self.edits.landing.land
+        self.edits.landing.land = lambda change: rows.append(real(change)) or rows[-1]
+        with self.edits.lock:  # the worker can't take its turn yet
+            t = threading.Thread(target=self.undo.undo)
+            t.start()
+            threading.Event().wait(0.3)
+        t.join(5)
+        self.assertGreaterEqual(rows[0]["queued"][A]["waitS"], 0.3)
+
+    def test_a_reload_that_fails_after_the_write_still_answers_the_undo(self):
+        self.hand(A, "two", "TWO")
+        self.edits.landing._land = lambda *a: (_ for _ in ()).throw(RuntimeError("the reload broke"))
+        r = self.undo.undo()
+        self.assertEqual((r["ok"], (self.repo / A).read_text()), (True, "one\ntwo\n"), r)
 
     def test_nothing_to_undo(self):
         self.assertEqual(self.undo.undo()["error"], NOTHING)

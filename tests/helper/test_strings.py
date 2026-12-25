@@ -21,6 +21,7 @@ DONE_ROUNDS = {  # round → the files its ids live in
          "skills/run/SKILL.md", "generator/Sources/LiveEditGenCore/AppShape.swift",
          "generator/Sources/LiveEditGenCore/Scan.swift",
          "generator/Sources/LiveEditGenCore/EntryPoints.swift"],  # slice 10's 10b
+    13: ["helper/landing.py"],  # slice 11's step 8: S11-1 to S11-9
 }
 
 

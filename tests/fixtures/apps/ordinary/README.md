@@ -11,6 +11,7 @@ and no launch arguments. Slice 10's job is to run apps like this one.
 | | |
 |---|---|
 | Project | `Ordinary.xcodeproj`, one target, a synchronized folder (`Ordinary/`, no file listed by hand) |
+| Packages | Two local ones: `Packages/Design` (the metric and the pin's mark) and `Packages/NoteViews` (a row's heading and the note editor), which depends on it |
 | Sandbox | On, through the `ENABLE_APP_SANDBOX` build setting; no entitlements file |
 | Signing | Automatic, no team: Xcode signs it to run locally |
 | Scenes | A `WindowGroup` and a `Settings` window |
@@ -18,8 +19,20 @@ and no launch arguments. Slice 10's job is to run apps like this one.
 | Bundle id | `dev.live-edit.ordinary`, so its container, data and preferences belong to nobody else |
 | Deployment | macOS 15 |
 
-Views worth editing: `ContentView` (the split view), `NoteRow`, `NoteDetail`, `SettingsView`. On an empty store
-the app adds three welcome notes (`WelcomeNotes.swift`), so a new store is never blank.
+Views worth editing: `ContentView` (the split view), `NoteRow`, `NoteDetail`, `SettingsView`, and in the packages
+`NoteHeading`, `NoteEditor` and `PinMark`. On an empty store the app adds three welcome notes
+(`WelcomeNotes.swift`), so a new store is never blank.
+
+## Its metric
+
+`Packages/Design/…/NoteMetrics.swift` holds the note views' measures. Slice 11 step 9a added it for the gate to try.
+`NoteHeading` and `NoteEditor` read it, and `ContentView` copies `gap` into a stored `static let`, so a new value
+reaches that copy only when `ContentView.swift` reloads too.
+
+The metric and its readers are in packages so the panel can edit it: without a build server SourceKit-LSP can't place
+a name declared in the app target. There are two packages because the helper warms SourceKit-LSP with a name one
+package declares and another reads. Keep `PinMark` in `Design`: Swift Live Edit puts its runtime in a package that has a
+view, and the warm-up looks for names that package declares.
 
 ## Build and open
 

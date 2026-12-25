@@ -154,11 +154,17 @@ class WarmAfterWriteTests(Base):
         self.assertTrue(warm_calls and warm_calls[0] < answered - 0.2)  # it asked while the reload ran
 
     def test_every_place_a_write_lands_starts_the_warm_up(self):
+        # Slice 11: one write, in `landing.py`, calls the change's `on_written` once the file holds it; every change the
+        # panel's checks build (a value, an insert or a reset, a metric) passes `self.written(data)` as that.
+        landing_src = Path(edits_mod.__file__).with_name("landing.py").read_text()
+        sites = [m.start() for m in re.finditer(r"writtenAt=round\(t_written", landing_src)]
+        self.assertEqual(len(sites), 1)
+        self.assertIn("change.on_written()", landing_src[sites[0]:sites[0] + 400])
         src = Path(edits_mod.__file__).read_text()
-        sites = [m.start() for m in re.finditer(r"writtenAt=round\(t_written", src)]
-        self.assertEqual(len(sites), 3)
-        for at in sites:
-            self.assertIn("self.written(data)", src[at:at + 600])
+        built = [m.start() for m in re.finditer(r"return (?:Change\.(?:value|metric)|make)\(", src)]
+        self.assertEqual(len(built), 3)
+        for at in built:
+            self.assertIn("on_written=lambda: self.written(data)", src[at:at + 500])
 
     def test_a_refused_write_warms_nothing(self):
         self.e._edit = lambda data, t: {"ok": False, "line": "Didn't write: stale"}

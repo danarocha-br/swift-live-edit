@@ -33,11 +33,11 @@
             return "#\(next)"
         }
 
-        /// Keep only what's in the tree now.
-        nonisolated static func prune(live serials: Set<Int>) {
-            values = values.filter { serials.contains($0.key) }
-            flagsBySerial = flagsBySerial.filter { serials.contains($0.key) }
-            LiveEditEnvStore.prune(live: serials)
+        /// Of the serials up to `settled`, keep only what's in the tree now. Later ones may be in the next tree.
+        nonisolated static func prune(live serials: Set<Int>, upTo settled: Int) {
+            values = values.filter { $0.key > settled || serials.contains($0.key) }
+            flagsBySerial = flagsBySerial.filter { $0.key > settled || serials.contains($0.key) }
+            LiveEditEnvStore.prune(live: serials, upTo: settled)
         }
 
         nonisolated(unsafe) private static var staticFlags: [ObjectIdentifier: Flags] = [:]
@@ -204,6 +204,7 @@
         public func body(content: Content) -> some View {
             let _ = found
             let _ = attachesWindow ? LiveEditAttachment.shared.version : 0
+            let _ = LiveEditTreeAsk.shared.version
             content.backgroundPreferenceValue(_IdentifiedViewsKey.self) { tree in
                 let _ =
                     attachesWindow
@@ -232,6 +233,14 @@
         static let shared = LiveEditAttachment()
         private(set) var version = 0
         func changed() { version += 1 }
+    }
+
+    /// The inspector asks for the tag tree again (`askForTree`): the root reads this in its body, so it runs again and sends
+    /// its tree. The app's own bodies don't run.
+    @MainActor @Observable final class LiveEditTreeAsk {
+        static let shared = LiveEditTreeAsk()
+        private(set) var version = 0
+        func again() { version += 1 }
     }
 
     final class LiveEditWindowSlot {

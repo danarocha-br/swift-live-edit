@@ -1,5 +1,7 @@
 """Plan 10 step 2: the sample app, its variants and its data script.
 
+Plan 11 step 9a: its metric in one local package, the views that read it in another, and the view that copied it.
+
 Nothing here opens the app or reads its real data. The data script runs with HOME set to a scratch folder, so
 every place it looks at is inside that folder. Building the app and its variants takes a few minutes, so it runs
 only with LIVE_EDIT_BUILD_SAMPLE=1.
@@ -9,18 +11,27 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import os
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
+from tests.helper import support  # noqa: F401
 from tests.helper import sample_app
+from helper import build, config, edits, origins
 
 DATA_SH = sample_app.SOURCE / "data.sh"
+GEN = support.PLUGIN_ROOT / "generator/.build/release/live-edit-gen"
+PACKAGES = ["Packages/Design", "Packages/NoteViews"]
+METRICS = "Packages/Design/Sources/Design/NoteMetrics.swift"
+VIEWS = "Packages/NoteViews/Sources/NoteViews"
 
 
 def _tree_digest(root: Path) -> str:
@@ -44,7 +55,9 @@ class FixtureShape(unittest.TestCase):
     def test_synchronized_folder(self):
         self.assertIn("objectVersion = 77;", self.project)
         self.assertIn("isa = PBXFileSystemSynchronizedRootGroup;", self.project)
-        self.assertNotIn("PBXBuildFile", self.project)  # no file is listed one by one
+        # No file is listed one by one: the only build files are the two local packages' products.
+        self.assertEqual(re.findall(r"isa = PBXBuildFile; (\w+) =", self.project), ["productRef", "productRef"])
+        self.assertEqual(re.findall(r"relativePath = (.+);", self.project), PACKAGES)
 
     def test_sandbox_from_the_build_setting_only(self):
         self.assertEqual(self.project.count("ENABLE_APP_SANDBOX = YES;"), 2)
@@ -58,10 +71,89 @@ class FixtureShape(unittest.TestCase):
         self.assertIn("WindowGroup {", self.app)
         self.assertIn("Settings {", self.app)
         self.assertIn("ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)", self.app)
-        for path in (sample_app.SOURCE / "Ordinary").glob("*.swift"):
+        for path in [*(sample_app.SOURCE / "Ordinary").glob("*.swift"), *(sample_app.SOURCE / "Packages").glob("*/Sources/**/*.swift")]:
             text = path.read_text()
             self.assertNotIn("url:", text, path.name)
             self.assertNotIn("groupContainer", text, path.name)
+
+    def test_a_metric_its_readers_and_a_copy_of_one_of_its_values(self):
+        source = (sample_app.SOURCE / METRICS).read_text()
+        self.assertEqual(re.findall(r"public static let (\w+): CGFloat = \d+", source), ["gap", "lineGap", "detailPadding"])
+        swift = {p.name: p.read_text() for folder in ("Ordinary", VIEWS) for p in (sample_app.SOURCE / folder).glob("*.swift")}
+        self.assertEqual(sorted(n for n, text in swift.items() if "NoteMetrics." in text),
+                         ["ContentView.swift", "NoteEditor.swift", "NoteHeading.swift"])
+        # Stored, and not a number: the generator doesn't rewrite it to a computed one, so it keeps the value it read.
+        self.assertIn("private static let listInsets = EdgeInsets(top: NoteMetrics.gap,", swift["ContentView.swift"])
+        for name in ("NoteEditor.swift", "NoteHeading.swift"):
+            self.assertNotIn("static let", swift[name], name)
+
+
+@unittest.skipUnless(Path("/usr/bin/swift").exists(), "needs the Swift toolchain")
+class Metric(unittest.TestCase):
+    """What the generator and the helper read from the metric. The app is neither built nor opened."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not GEN.is_file():
+            subprocess.run(["/usr/bin/swift", "build", "-c", "release", "--product", "live-edit-gen", "--package-path",
+                            str(GEN.parents[2])], check=True, capture_output=True)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.real = sample_app.make(None, self.base / "wt")
+        subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", str(self.real)], check=True)  # the generator lists
+        subprocess.run(["/usr/bin/git", "-C", str(self.real), "add", "-A"], check=True)  # files with git
+
+    def gen(self, *args: str, request: str | None = None) -> list[dict]:
+        r = subprocess.run([str(GEN), *args], capture_output=True, text=True, input=request, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return [json.loads(line) for line in r.stdout.splitlines() if line.startswith("{")]
+
+    def make_tagged_copy(self) -> Path:
+        """The tagged copy, made as setup makes it, without building it. Returns the generator's state folder."""
+        state = self.base / "gen"
+        state.mkdir()
+        options = state / "options.json"
+        data = config.DataSection(none=False, file="default.store", base="container", redirect="home")
+        cfg = config.Config(root=self.real, schema=1, entry_points=[], data=data)
+        facts = config.ProjectFacts("Ordinary.xcodeproj", "Ordinary", ["Ordinary"], PACKAGES)
+        options.write_text(json.dumps(config.gen_options(cfg, facts, build.RUNTIME_SRC)))
+        self.gen("all", str(self.real), str(self.base / "copy"), str(state), "--options", str(options))
+        return state
+
+    def test_the_helper_has_a_name_in_another_package_to_warm_with(self):
+        # With none, the helper starts SourceKit-LSP as failed, and every name in a package is read-only.
+        probe = edits.warm_probe(SimpleNamespace(worktree=self.real, gen_state=self.make_tagged_copy()))
+        self.assertIsNotNone(probe)
+        self.assertEqual(Path(probe[0]).parent, self.real / VIEWS)
+
+    def test_a_new_value_reloads_the_file_that_copied_it(self):
+        state = self.make_tagged_copy()
+        old = (self.real / METRICS).read_text()
+        new = old.replace("static let gap: CGFloat = 8", "static let gap: CGFloat = 10")
+        self.assertNotEqual(old, new)
+        request = json.dumps({"files": [{"rel": METRICS, "old": old, "new": new}]}) + "\n"
+        answer = self.gen("route", str(self.real), str(self.base / "copy"), str(state), request=request)[-1]
+        first = answer["files"][0]
+        self.assertEqual((answer["route"], first["rel"], first["alsoReload"]),
+                         ("reload", METRICS, ["Ordinary/ContentView.swift"]), answer)
+
+    def test_a_readers_rows_name_the_metric_as_their_origin(self):
+        index = SimpleNamespace(report=self.gen("index", str(self.real))[-1])
+        for rel, name in ((f"{VIEWS}/NoteHeading.swift", "NoteMetrics.lineGap"),
+                          (f"{VIEWS}/NoteEditor.swift", "NoteMetrics.gap")):
+            with self.subTest(rel):
+                lines = (self.real / rel).read_text().split("\n")
+                line = next(i for i, text in enumerate(lines, 1) if "VStack(" in text)
+                column = lines[line - 1].index("VStack") + 1
+                fields = self.gen("splice", "fields", "clean", str(self.real / rel), f"{line}:{column}")[-1]
+                src = origins.Sources(rel=rel, line=line, column=column, key="", name=fields["name"],
+                                      leaves=fields["leaves"], root=self.real, index=index, chain=fields.get("chain"))
+                row = next(r for r in origins.props(src)["props"] if r["prop"] == "gap")  # the stack's spacing
+                self.assertEqual((row["origin"]["kind"], row["origin"]["name"], row["origin"]["path"]),
+                                 ("metric", name, METRICS), row)
 
 
 class Variants(unittest.TestCase):

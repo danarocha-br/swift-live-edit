@@ -11,6 +11,8 @@ from pathlib import Path
 from tests.helper import support  # noqa: F401
 from helper import fields as fields_mod
 from helper import inserts, origin_edits, origins
+from helper.landing import Change
+from tests.helper.landing_support import write_through, writing_landing
 
 GEN = Path(__file__).resolve().parents[2] / "plugins/live-edit/generator/.build/release/live-edit-gen"
 COMP = "ds/FilterChoice.swift"
@@ -201,23 +203,21 @@ class Base(unittest.TestCase):
         return answer, {p["prop"]: p for p in answer["props"]}
 
     def apply(self, edit, value):
-        """A leaf edit where the row says (`at`), as `Edits._edit_inner` writes it."""
+        """A leaf edit where the row says (`at`), as `Edits.edit`'s checks pass it on, landed (`landing.py`)."""
         at = edit["at"]
-        out = self.gen("apply", "clean", str(self.root / at["path"]), f"{at['line']}:{at['column']}", edit["field"].lstrip("~"),
-                       edit["old"], value)
-        self.assertTrue(out.get("ok"), out)
-        return (self.root / at["path"]).read_text()
+        return write_through(writing_landing(self.root, GEN), Change.value(
+            at["path"], f"{at['line']}:{at['column']}", edit["field"].lstrip("~"), edit["old"], value,
+            {"field": edit["field"]}))
 
     def insert(self, edit, value, sel):
-        """An insert where the row says, as `Edits._edit_insert` writes it."""
+        """An insert where the row says, as `Edits.edit`'s checks build it, landed (`landing.py`)."""
         self.assertIsNone(fields_mod.allowed(edit, value))
         spec, why = inserts.spec(edit, value)
         self.assertIsNone(why)
         spec.update(expectChain=edit["chain"], fontModifiers=edit["fontModifiers"])
         at = edit.get("at") or sel
-        out = self.gen("insert", "clean", str(self.root / at["path"]), f"{at['line']}:{at['column']}", json.dumps(spec))
-        self.assertTrue(out.get("ok"), out)
-        return (self.root / at["path"]).read_text()
+        return write_through(writing_landing(self.root, GEN), Change.insert(
+            at["path"], f"{at['line']}:{at['column']}", spec, {"field": edit["field"], "from": inserts.NONE, "to": value}))
 
 
 class Inside(Base):

@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -175,8 +176,34 @@ class Helper:
             if self.setup["running"]:
                 return {"ok": False, "error": "setup is already running"}
             self.setup.update(running=True, lines=[])
+        try:
+            row, afterwards = self._run_setup(worktree, rebuild=rebuild, refresh=refresh, real=real, force=force)
+        finally:
+            self.setup["running"] = False
+        if afterwards is not None:
+            try:
+                afterwards()
+            except Exception as e:  # noqa: BLE001
+                self.log("new_build_error", error=f"{type(e).__name__}: {e}")
+        if self.app_rec and not self.app_rec.get("ending") and self.on_launched:
+            try:
+                self.on_launched(self.app_rec)
+            except Exception as e:  # noqa: BLE001  the setup's row is written; nothing after it may fail the setup
+                self.log("launched_error", error=f"{type(e).__name__}: {e}")
+        return row
+
+    def _run_setup(self, worktree: Path, *, rebuild: bool, refresh: bool, real: bool, force: bool) -> tuple[dict, Callable | None]:
+        """The setup, until a new build is taken as known, and what `on_new_build` leaves for afterwards. `running` stays on
+        for all of it: the watcher starts no look that would compare the files with the build before, and take a save that
+        is in the new one for a change."""
         self.worktree = worktree
         before = self.app_rec  # a setup that fails before the launch hands back no app
+
+        def before_copy(ctx):
+            try:
+                return self.on_copy(ctx) if self.on_copy else None
+            except Exception as e:  # noqa: BLE001  a tree that can't be read here never fails the setup
+                self.log("before_copy_error", error=f"{type(e).__name__}: {e}")
 
         def say(line: str) -> None:
             self.setup["lines"].append(line)
@@ -197,8 +224,12 @@ class Helper:
                 except Exception as e:  # noqa: BLE001
                     self.log("names_start_failed", error=str(e))
             stale = setup_mod.stale_reasons(ctx)
-            if not stale and not rebuild and not refresh and not real:
-                if appctl.running(self.paths):
+            builds = bool(stale or rebuild or refresh or real)
+            running = not builds and appctl.running(self.paths)
+            if not builds and not running and setup_mod.swift_changed(ctx):
+                stale, builds = [setup_mod.SWIFT_CHANGED], True  # the row's reason; the setup itself finds nothing stale
+            if not builds:
+                if running:
                     row = {"ok": True, "kind": "already running", "steps": []}
                 else:
                     row, self.app_rec = setup_mod.relaunch(self.paths, worktree, say=say, quit_event=self.quit_app if self.app["conn"] else None,
@@ -207,7 +238,7 @@ class Helper:
                 row, self.app_rec = setup_mod.setup(self.paths, worktree, rebuild=rebuild or refresh or real, refresh=refresh,
                                                     real=real, say=say,
                                                     quit_event=self.quit_app if self.app["conn"] else None,
-                                                    ask_state=self.window_state, force=force)
+                                                    ask_state=self.window_state, force=force, before_copy=before_copy)
             row["stale"] = stale
         except Refusal as r:
             row = {"ok": False, "error": r.sentence, "refusal": r.as_json(), "steps": []}
@@ -216,7 +247,6 @@ class Helper:
         finally:
             if self.app_rec is None and before and before.get("ending"):
                 self.app_rec = before  # closed, but its real-data run is still to be ended (`session_tick`)
-            self.setup["running"] = False
         if not row.get("ok") and appctl.running(self.paths) and not (self.app_rec and self.app_rec.get("watch")
                                                                       and not self.app_rec["watch"]._stop.is_set()):
             # Setup stopped the watch first; a setup that failed before stopping the app leaves it running. The check
@@ -233,24 +263,20 @@ class Helper:
         # A full disk must not turn the setup's own answer, a refusal say, into an OSError.
         with contextlib.suppress(OSError), open(self.paths.state / "setup-runs.jsonl", "a") as f:
             f.write(json.dumps(row, default=str) + "\n")
+        afterwards = None
         if self.on_new_build and row.get("built") and setup_mod.launched(row):
             # Slice 9 step 12: whatever asked for the setup (the page's Rebuild, `swift-live-edit rebuild`, a stale `start`), the
             # app now runs a build of the branch it recorded, so editing follows that branch.
             try:
-                self.on_new_build(row)
+                afterwards = self.on_new_build(row)
             except Exception as e:  # noqa: BLE001
                 self.log("new_build_error", error=f"{type(e).__name__}: {e}")
-        if self.app_rec and not self.app_rec.get("ending") and self.on_launched:
-            try:
-                self.on_launched(self.app_rec)
-            except Exception as e:  # noqa: BLE001  the setup's row is written; nothing after it may fail the setup
-                self.log("launched_error", error=f"{type(e).__name__}: {e}")
-        return row
+        return row, afterwards
 
     def run_setup_holding_copy(self, worktree: Path, rebuild: bool = False, force: bool = False) -> dict:
         """A setup asked from outside the page (`swift-live-edit start`, `swift-live-edit rebuild`), under the lock the page's Rebuild
         holds: nothing else reaches the copy while it is made again, and the new build's resets (`on_new_build`: the apply
-        queue's files, the tree, held edits) don't race the apply queue's worker (slice 9 step 16, code review). A reload
+        queue's files, the tree, the edits waiting for a Rebuild) don't race the apply queue's worker (slice 9 step 16, code review). A reload
         waiting for InjectionNext under that lock stops waiting for a Rebuild, not for a start (`Edits.holding_copy`, a
         review)."""
         edits = getattr(self, "edits", None)
@@ -258,7 +284,10 @@ class Helper:
             return self.run_setup(worktree, rebuild=rebuild, force=force)
 
     on_launched = None
-    on_new_build = None  # routes: a setup that launched a new build resets the branch baseline (slice 9 step 12)
+    on_copy = None  # edits: the tree as a setup is about to copy it, so a save during the build isn't taken as built
+    # routes: a setup that launched a new build resets the branch baseline (slice 9 step 12). Returns what can wait until the
+    # setup has ended, or None.
+    on_new_build = None
     on_setup_begin = None
     carrier = None  # sessions.carry: `swift-live-edit start` and `ticket` hand over and pin (slice 2 step 2)
 

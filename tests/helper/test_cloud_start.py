@@ -38,7 +38,7 @@ class StartFromChat(unittest.TestCase):
         self.stopped_at = []
         for target, name, fake in (
                 (pins, "status", lambda paths: {"state": "ok"}),
-                (setup, "generate", lambda ctx, ledger: {}),
+                (setup, "generate", lambda ctx, ledger, before_copy=None: {}),
                 # The first thing after the data copy: getting here is getting past the hold, and nothing after it runs.
                 (injection, "stop", self.stop_here),
                 (injection, "start", self.never("injection.start")),

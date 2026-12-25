@@ -4,6 +4,7 @@ scratch git repo with the real review and undo, no app."""
 import json
 import shutil
 import subprocess
+import threading
 import unittest
 from pathlib import Path
 
@@ -67,6 +68,43 @@ class ClearOnRevertTests(Runs):
         self.assertFalse(self.undo.view()["can"])
         self.assertIsNone(self.undo.view()["why"])  # no sentence: the step left the review
 
+    def test_a_claude_step_that_puts_one_file_back_keeps_undo_for_the_other(self):
+        self.hand(A, "two", "TWO")
+        b = (self.repo / B).read_text()
+        self.claude({A: ORIGINAL, B: "new\n"})
+        self.assertEqual([(s["id"], s["files"]) for s in self.review.steps()], [(2, [B])])
+        self.assertEqual(self.undo.view(), {"can": True, "step": 2, "files": [B]})  # what Changes lists, no more
+        r = self.undo.undo()
+        self.assertEqual((r["ok"], r.get("files")), (True, [B]), r)
+        self.assertEqual((self.repo / B).read_text(), b)
+        self.assertEqual((self.repo / A).read_text(), ORIGINAL)  # not "TWO": the step that wrote it has left Changes
+        self.assertEqual(self.ids(), [])
+
+    def test_a_claude_step_that_puts_every_file_back_hides_undo(self):
+        b = (self.repo / B).read_text()
+        self.claude({A: "one\nTWO\n", B: "new\n"})
+        self.claude({A: ORIGINAL, B: b}, turn=2)
+        self.assertEqual(self.ids(), [])
+        self.assertEqual(self.undo.view(), {"can": False, "why": None})
+
+    def test_a_turn_that_changes_a_put_back_file_again_undoes_to_the_put_back_text(self):
+        self.hand(A, "two", "TWO")
+        b = (self.repo / B).read_text()
+        self.claude({A: ORIGINAL, B: "new\n"})
+        self.claude({A: "one\nthree\n"})  # the same turn, released in a second part
+        self.assertEqual(self.undo.view(), {"can": True, "step": 2, "files": [A, B]})
+        self.assertTrue(self.undo.undo()["ok"])
+        self.assertEqual(((self.repo / A).read_text(), (self.repo / B).read_text()), (ORIGINAL, b))
+        self.assertEqual(self.ids(), [])
+
+    def test_an_outside_change_to_a_put_back_file_leaves_undo_open(self):
+        self.hand(A, "two", "TWO")
+        self.claude({A: ORIGINAL, B: "new\n"})
+        self.outside(A, "one\ntwo\nmore\n")
+        self.assertTrue(self.undo.view()["can"])  # the last step no longer has that file
+        self.outside(B, "newer\n")
+        self.assertFalse(self.undo.view()["can"])
+
     def test_a_partial_hand_change_keeps_the_step_and_the_outside_line(self):
         self.hand(A, "two", "TWO")
         self.outside(A, "one\nTWO\nmore\n")
@@ -81,6 +119,145 @@ class ClearOnRevertTests(Runs):
         steps = self.review.steps()
         self.assertEqual([(s["id"], s["files"]) for s in steps], [(1, [B])])
         self.assertEqual({l["file"] for l in steps[0]["lines"]}, {B})
+
+
+class UnseenRevertTests(Runs):
+    """A file put back while nothing watched it (`git checkout` with Swift Live Edit stopped). Its steps clear when the tree is
+    next read, or at the next panel write if that comes first, so they never take the new step with them."""
+
+    def put_back(self, text=ORIGINAL):
+        (self.repo / A).write_text(text)  # not reported
+
+    def two_steps(self):
+        self.hand(A, "two", "TWO")
+        self.hand(A, "TWO", "THREE")
+
+    def ask(self):
+        """A panel request, sent: its step is listed now, and its turn's files join it later."""
+        req = {"id": 1, "kind": "ask"}
+        self.review.request_sent(req, "do it")
+        return req
+
+    def answer(self, req, text):
+        entries = [{"rel": A, "old": (self.repo / A).read_text(), "new": text, "turn": 1}]
+        (self.repo / A).write_text(text)
+        self.undo.claude_step(self.review.claude_batch(entries, 1, req), entries)
+
+    def assert_only_step_3(self):
+        self.assertEqual(self.ids(), [3])
+        self.assertEqual([s["id"] for s in self.web_steps()], [3])
+        lines = self.review.files()["files"][0]["lines"]
+        self.assertEqual([(l["step"], l["from"], l["to"]) for l in lines], [(3, "two", "TWO")])
+        self.assertEqual(self.undo.view(), {"can": True, "step": 3, "files": [A]})
+
+    def test_a_panel_edit_after_it_keeps_its_step_and_undo(self):
+        self.two_steps()
+        self.put_back()
+        self.hand(A, "two", "TWO")  # leaves the file as it was before step 2
+        self.assert_only_step_3()
+        self.assertTrue(self.undo.undo()["ok"])
+        self.assertEqual((self.repo / A).read_text(), ORIGINAL)
+        self.assertEqual(self.ids(), [])
+
+    def test_a_panel_edit_after_it_in_a_new_run_keeps_its_step_and_undo(self):
+        self.two_steps()
+        self.put_back()
+        self.review.new_run(self.repo)
+        self.hand(A, "two", "TWO")
+        self.assert_only_step_3()
+
+    def test_reading_the_tree_clears_its_steps_and_closes_undo(self):
+        self.two_steps()
+        self.put_back()
+        self.review.new_run(self.repo)
+        self.review.reread()
+        self.assertEqual(self.ids(), [])
+        self.assertFalse(self.undo.view()["can"])
+        self.claude({A: "one\nTWO\n"})
+        self.assert_only_step_3()
+
+    def test_reading_the_tree_leaves_files_as_the_steps_left_them(self):
+        self.two_steps()
+        self.review.reread()
+        self.assertEqual(self.ids(), [1, 2])
+        self.assertTrue(self.undo.view()["can"])
+
+    def test_reading_the_tree_clears_a_file_a_step_made_and_git_took_away(self):
+        self.claude({"Sources/N.swift": "a\n"})
+        (self.repo / "Sources/N.swift").unlink()
+        self.review.reread()
+        self.assertEqual(self.ids(), [])
+
+    def test_the_helper_reads_the_tree_at_start(self):
+        from types import SimpleNamespace
+        from helper.edits import Edits
+        self.two_steps()
+        self.put_back()
+        index = SimpleNamespace(start=lambda: None)
+        e = Edits.__new__(Edits)  # the real methods, none of the processes
+        e.h, e.tree_lock = self.h, threading.RLock()
+        e.scope_files, e.ensure_index = (lambda ctx: [A]), (lambda ctx: index)
+        e.reread_tree(SimpleNamespace(worktree=self.repo))
+        self.assertEqual((e.known, self.ids()), ({A: ORIGINAL}, []))
+
+    def test_put_back_to_between_two_steps_clears_only_the_later(self):
+        self.two_steps()
+        self.put_back("one\nTWO\n")  # as it was before step 2
+        self.hand(A, "one", "ONE")
+        self.assertEqual(self.ids(), [1, 3])
+        self.assertTrue(self.undo.view()["can"])
+
+    def test_an_edit_back_to_the_start_after_it_still_clears_and_hides_undo(self):
+        self.two_steps()
+        self.put_back("one\nTWO\n")
+        self.hand(A, "TWO", "two")
+        self.assertEqual(self.ids(), [])
+        self.assertFalse(self.undo.view()["can"])
+
+    def test_another_files_steps_stay(self):
+        self.claude({A: "one\nTWO\n", B: "one\nTWO\n"})
+        self.hand(A, "TWO", "THREE")
+        self.put_back()
+        self.hand(A, "two", "TWO")
+        self.assertEqual([(s["id"], s["files"]) for s in self.review.steps()], [(1, [B]), (3, [A])])
+
+    def test_a_refused_write_after_it_leaves_the_clearing_to_the_watcher(self):
+        self.two_steps()
+        self.put_back()
+        self.undo.before_write([A])
+        self.undo.panel_step(None)
+        self.outside(A, ORIGINAL)  # the watcher's look comes after the refusal
+        self.assertEqual(self.ids(), [])
+        self.assertFalse(self.undo.view()["can"])
+        self.hand(A, "one", "ONE")
+        lines = self.review.files()["files"][0]["lines"]
+        self.assertNotIn(ALSO_OUTSIDE, [l.get("text") for l in lines])
+
+    def test_a_held_turn_that_started_from_a_steps_text_clears_nothing(self):
+        # Claude writes TWO and is held; the panel takes it back (step 1), then writes 16 (step 2). The turn's old side is
+        # the text from its start, which is step 2's too, but the file wasn't put back.
+        (self.repo / A).write_text("one\nTWO\n")
+        self.hand(A, "TWO", "two")
+        self.hand(A, "two", "16")
+        entries = [{"rel": A, "old": ORIGINAL, "new": "one\n16\n", "turn": 1}]
+        self.q.after_files(entries, {"ok": True})
+        self.assertEqual(self.ids(), [1, 2, 3])
+
+    def test_a_request_answered_after_a_step_clears_as_the_later_one(self):
+        req = self.ask()
+        self.hand(A, "two", "TWO")
+        self.answer(req, "one\nTHREE\n")
+        self.put_back()
+        self.hand(A, "two", "TWO")
+        self.assert_only_step_3()
+
+    def test_a_step_made_before_a_requests_answer_stays_when_only_the_answer_is_put_back(self):
+        req = self.ask()
+        self.hand(A, "two", "TWO")
+        self.answer(req, "ONE\nTWO\n")
+        self.outside(A, "one\nTWO\n")
+        self.assertEqual(self.ids(), [2])
+
 
 class EarlierRunTests(Runs):
     def test_an_earlier_run_folds_and_this_run_is_listed_in_full(self):

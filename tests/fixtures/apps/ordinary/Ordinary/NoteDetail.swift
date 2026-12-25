@@ -1,3 +1,4 @@
+import NoteViews
 import SwiftUI
 
 struct NoteDetail: View {
@@ -6,20 +7,12 @@ struct NoteDetail: View {
     @AppStorage("fontSize") private var fontSize = 14.0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField("Title", text: $note.title)
-                .font(.title2.bold())
-                .textFieldStyle(.plain)
-            TextEditor(text: $note.text)
-                .font(.system(size: fontSize))
-                .scrollContentBackground(.hidden)
-        }
-        .padding(20)
-        .toolbar {
-            ToolbarItemGroup {
-                Toggle("Pinned", systemImage: "pin", isOn: $note.pinned)
-                Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
+        NoteEditor(title: $note.title, text: $note.text, fontSize: fontSize)
+            .toolbar {
+                ToolbarItemGroup {
+                    Toggle("Pinned", systemImage: "pin", isOn: $note.pinned)
+                    Button("Delete", systemImage: "trash", role: .destructive, action: onDelete)
+                }
             }
-        }
     }
 }

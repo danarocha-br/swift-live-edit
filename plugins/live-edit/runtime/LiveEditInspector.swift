@@ -99,6 +99,8 @@
         private var signature = ""
         nonisolated(unsafe) private static var latest: _IdentifiedViewTree = .empty
         nonisolated(unsafe) private static var dirty = false
+        /// How many trees have come, for `tests/helper/test_runtime_list_rows.py`.
+        nonisolated(unsafe) static var treesReceived = 0
         private weak var window: NSWindow?
         /// The attached window, readable from a view's body (which runs on the main thread, but isn't isolated to it).
         nonisolated(unsafe) private static weak var attached: NSWindow?
@@ -109,6 +111,14 @@
         private var closedSeenHidden = false
         private var closeObserver: Any?
         private var timer: Timer?
+        /// How many more times to ask the root for its tree (`askForTree`), of `asksPerChange` after each change.
+        private var asksLeft = 0
+        private static let asksPerChange = 2
+        /// A hash of every layer's key and rectangle in the last tree: the `signature` has only the shown rows'.
+        private var placesHash = 0
+        /// The last serial given out at each of the latest ticks, oldest first.
+        private var serialsAtTicks: [Int] = []
+        private static let ticksKept = 6
         /// Windows of the same kind that asked to be attached while another one was open, oldest first. When the attached
         /// window closes, the first of them still open takes over.
         private var waiting: [WeakWindow] = []
@@ -148,6 +158,7 @@
         nonisolated static func received(_ tree: _IdentifiedViewTree) {
             latest = tree
             dirty = true
+            treesReceived += 1
         }
 
         /// A tree from a root that finds its own window (slice 10 step 6). Only the attached window's tree is kept: a second
@@ -287,6 +298,7 @@
                     self?.reloadModifiersIfChanged()
                     self?.keepFocusOutlines()  // first, so a reload clears the outlines before the new tree draws any
                     self?.refresh()
+                    self?.askForTree()
                     self?.noteVisibility()
                     self?.followClosedWindow()
                 }
@@ -346,6 +358,9 @@
             hiddenAncestor = false
             passesClicksAncestor = false
             Self.latest = .empty
+            asksLeft = 0
+            placesHash = 0
+            serialsAtTicks = []
             window = nil
             Self.attached = nil
             print("[live-edit] inspector detached from a closed window")
@@ -390,10 +405,35 @@
             var counter = 0
             roots = parse(Self.latest, prefix: "", depth: 0, clip: .infinite, counter: &counter)
             let all = allLayers()
+            var places = Hasher()
+            for layer in all {
+                places.combine(layer.key)
+                places.combine(layer.rect.minX)
+                places.combine(layer.rect.minY)
+                places.combine(layer.rect.width)
+                places.combine(layer.rect.height)
+            }
+            let hash = places.finalize()
+            if hash != placesHash { asksLeft = Self.asksPerChange }
+            placesHash = hash
             LiveEditRegistry.live = Set(all.map(\.serial))
-            LiveEditRegistry.prune(live: LiveEditRegistry.live)
+            // A tag that ran a moment ago may be missing only because this tree is early: the one asked for brings it.
+            let settled = serialsAtTicks.count < Self.ticksKept ? 0 : serialsAtTicks[0]
+            LiveEditRegistry.prune(live: LiveEditRegistry.live, upTo: settled)
             rebuildRows()
             if focusKey != nil { drawFocusOutlines() }
+        }
+
+        /// A `List`'s rows are laid out in views of their own, after the root's tree is collected, so that tree can hold a
+        /// row's old place. Often nothing sends another one, and the outline stays where the row was. So after a tag has
+        /// run, or a tree in which something moved, the root is asked for its tree again. Twice, a tick apart, as the first
+        /// can still come before a slow layout; then not until the next such change.
+        private func askForTree() {
+            if LiveEditRegistry.next != serialsAtTicks.last ?? 0 { asksLeft = Self.asksPerChange }
+            serialsAtTicks = (serialsAtTicks + [LiveEditRegistry.next]).suffix(Self.ticksKept)
+            guard asksLeft > 0 else { return }
+            asksLeft -= 1
+            LiveEditTreeAsk.shared.again()
         }
 
         /// A proxy is followed by what its view contains: `[proxy, tree, proxy, tree…]`.

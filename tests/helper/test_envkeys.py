@@ -96,9 +96,11 @@ class GenerateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
         (base / "gen").mkdir()
+        (base / "state").mkdir()
         self.ctx = SimpleNamespace(worktree=base / "wt", wt=base / "state", copy=base / "copy", gen_state=base / "gen", paths=None,
                                    config=None, facts=SimpleNamespace(classic=False, target_name=None))
-        self.saved = (setup.build.ensure_generator, setup.envkeys.keys_for, setup.config.gen_options, setup.subprocess.run)
+        self.saved = (setup.build.ensure_generator, setup.envkeys.keys_for, setup.config.gen_options, setup.subprocess.run,
+                      setup.swift_files)
         self.answers = [[], ["contentMargin"]]
         self.runs = []
         setup.build.ensure_generator = lambda paths, ledger=None: Path("/gen")
@@ -110,10 +112,11 @@ class GenerateTests(unittest.TestCase):
             self.runs.append((argv[1], json.loads(Path(argv[-1]).read_text())["runtimeSource"]))
             return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "runtime": {}}) + "\n", stderr="")
         setup.subprocess.run = run
+        setup.swift_files = lambda ctx: []  # it asks git, by the same `run`
 
     def tearDown(self):
         (self.setup.build.ensure_generator, self.setup.envkeys.keys_for, self.setup.config.gen_options,
-         self.setup.subprocess.run) = self.saved
+         self.setup.subprocess.run, self.setup.swift_files) = self.saved
         self.tmp.cleanup()
 
     def test_keys_known_only_after_the_first_run_generate_again_with_the_staged_runtime(self):
@@ -127,6 +130,15 @@ class GenerateTests(unittest.TestCase):
         self.answers = [["contentMargin"]]
         self.setup.generate(self.ctx, None)
         self.assertEqual([r[0] for r in self.runs], ["scan", "all"])
+
+    def test_the_tree_is_read_again_right_before_each_pass_that_copies_it(self):
+        """A save during a Rebuild: what the build has is the tree the last pass copied (`Edits.tree_before_copy`)."""
+        def before_copy(ctx):
+            self.assertIs(ctx, self.ctx)
+            self.assertTrue((ctx.gen_state / "options.json").exists())  # it says which files are in scope
+            self.runs.append(("read", None))
+        self.setup.generate(self.ctx, None, before_copy)
+        self.assertEqual([r[0] for r in self.runs], ["scan", "read", "all", "read", "all"])
 
 
 class SourceTests(unittest.TestCase):
@@ -287,7 +299,8 @@ class NoTapsTests(unittest.TestCase):
                 "injectionNext": {"short": "2.0.2"}, "generator": "src-g", "runtime": "src-r",
                 "envKeys": None, "envTaps": "off", "config": "c"}
         (self.root / "trust.json").write_text(json.dumps(base))
-        ctx = SimpleNamespace(wt=self.root, paths=object())
+        ctx = SimpleNamespace(wt=self.root, paths=SimpleNamespace(run_dir=self.root))
+        setup.injection.pid_file(ctx.paths).write_text(json.dumps({"pid": 1, "log": str(setup.injection_log(ctx))}))
         saved = (setup.fingerprint, setup.injection.ours)
         setup.injection.ours = lambda paths: 1
         try:

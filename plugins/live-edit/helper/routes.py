@@ -1,5 +1,5 @@
 """The routes after the edit is written (plan step 14; spec 4.4, 4.5, 4.9, 3.9): which way a change reaches the running app,
-edits held for a Rebuild, the reset notice, and the branch watch that turns editing off after a `git checkout`.
+edits waiting for a Rebuild, the reset notice, and the branch watch that turns editing off after a `git checkout`.
 
 The classifier is `live-edit-gen route`, long-lived, warmed when the helper starts or after a setup (its cold pass reads every
 Swift file once, about 2 s on a large app). Every page edit and every change seen in the real tree asks it first.
@@ -12,6 +12,7 @@ import os
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 NEEDS_REBUILD = "Needs a rebuild: {reason}. It takes about a minute and the app reopens on {screen}."
@@ -89,7 +90,7 @@ class Router:
 
 class Notices:
     """What the page shows above the edit lines. A notice stays until dismissed (spec 4.5, the user missed a 90 s one); the
-    needs-rebuild notice stays while anything is held."""
+    needs-rebuild notice stays while anything waits for a Rebuild, and a failed Rebuild's goes once a later one works."""
 
     def __init__(self):
         self.items: list[dict] = []
@@ -137,6 +138,8 @@ class BranchWatch:
         self.events: list[dict] = []
         self.root: Path | None = None
         self.gitdir: Path | None = None
+        self.log_seen: tuple | None = None  # which file the reflog was, its time and its size, when it was last read
+        self.log_lines: list[str] = []
         self.seen = 0
         self.branch = ""
 
@@ -144,8 +147,15 @@ class BranchWatch:
         return subprocess.run(["/usr/bin/git", "-C", str(self.root), *args], capture_output=True, text=True).stdout.strip()
 
     def _reflog(self) -> list[str]:
+        """The reflog's lines, read again only when its file changed: the loop asks ten times a second."""
         try:
-            return (self.gitdir / "logs" / "HEAD").read_text(errors="ignore").splitlines()
+            log = self.gitdir / "logs" / "HEAD"
+            st = os.stat(log)  # before the read: an entry added in between is seen at the next look
+            now = (log, st.st_ino, st.st_mtime_ns, st.st_size)
+            if now != self.log_seen:
+                self.log_lines = log.read_text(errors="ignore").splitlines()
+                self.log_seen = now
+            return self.log_lines
         except (FileNotFoundError, TypeError):
             return []
 
@@ -212,7 +222,7 @@ class BranchWatch:
 
     def check_location(self) -> None:
         """Slice 3 step 7: the new branch's `data` section, read as config only. A changed `base`, `folder` or `file` adds
-        the held line; nothing from the new source is read before the Rebuild, and the old copy is kept."""
+        the notice that says so; nothing from the new source is read before the Rebuild, and the old copy is kept."""
         from . import config, datamode  # noqa: PLC0415
         from .reasons import location_changed  # noqa: PLC0415
         plan = (self.r.e.h.app_rec or {}).get("data") or {}
@@ -241,7 +251,7 @@ class Routes:
         self.router = Router(edits)
         self.notices = Notices()
         self.branch = BranchWatch(self)
-        self.held: dict[str, str] = {}  # rel -> reason, waiting for a Rebuild
+        self.needs_rebuild: dict[str, str] = {}  # rel -> reason, waiting for a Rebuild ("held" is Claude's turn, in the queue)
         self.rebuilding: dict | None = None
         self.last_rebuild: dict | None = None
 
@@ -268,17 +278,18 @@ class Routes:
                 return str(e["args"]["openWith"]).replace("-", " ").title()
         return "its first screen"
 
-    def hold(self, ctx, answer: dict) -> str:
+    def wait_for_rebuild(self, ctx, answer: dict) -> str:
         for f in answer.get("files", []):
             if f.get("route") == "rebuild":
                 reason = next((x["reason"] for x in f.get("findings", []) if x["route"] == "rebuild"), answer["reason"])
-                self.held[f["rel"]] = reason
-        text = NEEDS_REBUILD.format(reason=answer["reason"], screen=self.screen(ctx))
-        self.notices.replace("rebuild", text, rebuild=True, files=sorted(self.held))
+                self.needs_rebuild[f["rel"]] = reason
+        text = NEEDS_REBUILD.format(reason=answer.get("line") or answer["reason"], screen=self.screen(ctx))
+        self.notices.replace("rebuild", text, rebuild=True, files=sorted(self.needs_rebuild))
         return text
 
-    def reset(self, reason: str) -> dict:
-        reply = self.e.h.ask_app("reset", timeout=3.0)
+    def reset(self, reason: str, ask=None) -> dict:
+        """The screen started again, and its notice; `ask` is how the app is asked (Landing's `app`)."""
+        reply = (ask or self.e.h.ask_app)("reset", timeout=3.0)
         if reply.get("ok"):
             text = RESET.format(reason=reason)
             with self.notices.lock:  # the same reason again moves its notice to now instead of adding a copy
@@ -312,13 +323,16 @@ class Routes:
             return {"ok": False, "error": "a rebuild is already running"}
         if self.e.h.worktree is None:
             return {"ok": False, "error": "no app set up yet"}
-        self.rebuilding = {"since": time.time(), "held": sorted(self.held), "readonly": self.branch.readonly,
+        # `held` stays the key (rule 64): the status answer carries `rebuilding` as it was before the rename. It lists the
+        # files waiting for a Rebuild.
+        self.rebuilding = {"since": time.time(), "held": sorted(self.needs_rebuild), "readonly": self.branch.readonly,
                            "refresh": refresh, "real": real}
         self.notices.replace("rebuilding", REBUILDING)
 
         def run():
             t0 = time.time()
-            row = {"kind": "real" if real else "refresh" if refresh else "rebuild", "held": sorted(self.held),
+            # The Rebuild's row keeps `held` as its key (rule 64): rows written before the rename have it, and readers expect it.
+            row = {"kind": "real" if real else "refresh" if refresh else "rebuild", "held": sorted(self.needs_rebuild),
                    "readonlyBefore": self.branch.readonly}
             try:
                 with self.e.holding_copy():  # nothing else reaches the copy while it is made again; a reload's wait ends
@@ -342,8 +356,8 @@ class Routes:
                         elif (rd := getattr(self.e.h, "real_data", None)) is not None:
                             rd.after_rebuild()  # no "back on the copy" line beside an app on real data
                         self.notices.drop("rebuilding")
-                        self.notices.add("rebuild-failed", REBUILD_FAILED.format(reason=own_sentence(out) or out.get("error")
-                                                                                 or "see the log"))
+                        self.notices.replace("rebuild-failed", REBUILD_FAILED.format(
+                            reason=own_sentence(out) or out.get("error") or "see the log"))
                     elif (out.get("refusal") or {}).get("id") == "copy-kept-old":
                         row["refusal"] = out["refusal"]
                         self.notices.drop("rebuilding")
@@ -359,11 +373,11 @@ class Routes:
                         reason = (out.get("error") or "see the log").replace(str(ctx.copy) + "/", "")
                         reason = own_sentence(out) or reason
                         self.notices.drop("rebuilding")
-                        self.notices.add("rebuild-failed", REBUILD_FAILED.format(reason=reason))
+                        self.notices.replace("rebuild-failed", REBUILD_FAILED.format(reason=reason))
             except Exception as e:  # noqa: BLE001
                 row.update(ok=False, error=f"{type(e).__name__}: {e}")
                 self.notices.drop("rebuilding")
-                self.notices.add("rebuild-failed", REBUILD_FAILED.format(reason=row["error"]))
+                self.notices.replace("rebuild-failed", REBUILD_FAILED.format(reason=row["error"]))
             finally:
                 self.rebuilding = None
                 self.last_rebuild = row
@@ -372,18 +386,24 @@ class Routes:
         threading.Thread(target=run, name="rebuild", daemon=True).start()
         return {"ok": True, "started": True}
 
-    def after_new_build(self, out: dict) -> None:
+    def after_new_build(self, out: dict) -> Callable:
         """What a new build changes here, called by run_setup for every setup that launched one (the page's Rebuild,
-        `swift-live-edit rebuild`, a stale `start`), even when a later step failed: held edits are in it, its branch is the
-        baseline, the tree and the classifier read the new copy."""
-        ctx = self.e.ctx()
-        self.held.clear()
+        `swift-live-edit rebuild`, a stale `start`), even when a later step failed: the edits waiting for a Rebuild are in it, its branch is the
+        baseline, and the classifier reads the new copy (returned, for once the setup has ended: it can take seconds). What the
+        build has is the tree as it was copied: a file saved since is the watcher's next change. An older Rebuild's failure goes only when this one worked: a failure after the launch
+        gets a notice from the page's `rebuild`, and none from chat."""
+        ctx = self.e.built_ctx()
+        self.needs_rebuild.clear()
         self.notices.drop("rebuild", "branch", "rebuilding", "location-changed", "real-data-stuck")
-        self.branch.reset_baseline((out.get("built") or {}).get("branch"))
-        self.e.reread_tree(ctx)
-        if self.e.queue is not None:
-            self.e.queue.drop_files()
-        self.router.warm(ctx)
+        if out.get("ok"):
+            self.notices.drop("rebuild-failed")
+        try:
+            self.branch.reset_baseline((out.get("built") or {}).get("branch"))
+        finally:  # the build is known whatever git says: a save made during it would be lost otherwise
+            if self.e.queue is not None:
+                self.e.queue.drop_files()
+            self.e.tree_as_built(ctx)
+        return lambda: self.router.warm(ctx)
 
     def dismiss(self, data: dict) -> dict:
         return {"ok": self.notices.dismiss(int(data.get("id") or 0))}
@@ -391,7 +411,9 @@ class Routes:
     def status(self) -> dict:
         from .reasons import TURN_BUSY  # noqa: PLC0415
         busy = self.turn_busy()
-        return {"notices": self.notices.visible(), "held": dict(self.held), "readonly": self.branch.readonly,
+        # `held` stays the status answer's key (rule 64): `tools/queue-check` reads `heldReason` from it, and the page may
+        # hold an answer from before the rename. It maps each file waiting for a Rebuild to its reason.
+        return {"notices": self.notices.visible(), "held": dict(self.needs_rebuild), "readonly": self.branch.readonly,
                 "turnBusy": busy, "rebuildBlocked": TURN_BUSY if busy else None,
                 "gitBusy": self.branch.git_busy, "rebuilding": self.rebuilding, "lastRebuild": self.last_rebuild,
                 "routerWarmMs": self.router.warm_ms}

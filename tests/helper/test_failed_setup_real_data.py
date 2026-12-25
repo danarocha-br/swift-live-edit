@@ -50,7 +50,7 @@ class Base(unittest.TestCase):
             (setup_mod, "stale_reasons", lambda ctx: ["source changed"]),
             (setup_mod, "ensure_folders", lambda ctx, ledger: None),
             (setup_mod, "current_branch", lambda wt: "main"),
-            (setup_mod, "generate", lambda ctx, ledger: {}),
+            (setup_mod, "generate", lambda ctx, ledger, before_copy=None: {}),
             (setup_mod, "launch", mock.Mock(side_effect=AssertionError("an app was launched"))),
             (datamode, "cloud_stores", lambda ctx: list(self.cloud)),
             (daemon.appctl, "running", lambda paths: {"pid": self.pid} if self.pid else None),

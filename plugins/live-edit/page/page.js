@@ -85,7 +85,7 @@ async function redeem() {
 }
 
 let hadLink = false;
-let helper = null, state = null, rowsVersion = -1, lastPid = null, restartedNote = false, fieldsFor = null, landed = [];
+let helper = null, state = null, rowsVersion = -1, lastPid = null, restartedNote = false, fieldsFor = null, drawnFor = null, landed = [];
 
 let lastStatus = '';
 function setStatus(text, cls) {
@@ -143,6 +143,7 @@ function bindFold(tile, key, openByDefault) {
 
 function render() {
   const s = state; if (!s) return;
+  const picked = walks.n !== null && s.n > walks.n;  // an ⌥-click in the app since the last look
   countWalks(s);
   $('show').hidden = !!s.windowVisible;
   // Slice 8 step 4 (#21): frame 33's hero. H7's warning, the "Selected" eyebrow, the kind glyph and the name with the view's
@@ -187,7 +188,15 @@ function render() {
   if (s.rowsVersion !== rowsVersion) loadLayers(s.rowsVersion);
   else markLayers();
   const keyNow = sel ? sel.key : null;
-  if (keyNow !== fieldsFor) { fieldsFor = keyNow; outlinedKey = null; loadFields(sel); tellSelection(sel); }
+  if (keyNow !== fieldsFor) {
+    const again = keyNow !== null && keyNow === drawnFor;
+    // An ⌥-click on another view leaves the field, which never hears it: the app has the keyboard. Any other change can be the
+    // app's own (the view went away, or its line moved), so what was being typed isn't written, and that's said.
+    if (picked) typed().forEach(applyTyped);
+    else if (!again) for (const i of typed()) addLine(rowsChanged(i.value), 'bad');
+    fieldsFor = drawnFor = keyNow; outlinedKey = null; if (again) readAgain(sel); else loadFields(sel);
+    tellSelection(sel);
+  }
   if (outlinedGen !== null && s.generation !== outlinedGen) outlinedKey = null;  // step 18: a reload cleared them in the app
   outlinedGen = s.generation;
   drawAskSel();
@@ -289,7 +298,7 @@ function drawCrumbs(sel) {
 // here (N)". A pick with nothing editable keeps the selection and offers the nearest editable view (spec 6.7).
 const dark = () => matchMedia('(prefers-color-scheme: dark)').matches;
 // Swatches show the current appearance: a switch redraws the rows.
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state && state.selected) loadFields(state.selected); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state && state.selected) readAgain(state.selected); });
 function swatch(o) {
   const c = dark() ? o.dark : o.light;
   const sw = el('span', 'swatch'); if (c) sw.style.background = '#' + c.slice(1, 7) + (c.length > 7 ? c.slice(7, 9) : '');
@@ -462,7 +471,10 @@ function rowMenu(row) {
       if (m) words.append(m[1], el('span', 'aside', m[2])); else words.textContent = text;
       b.appendChild(words);
       if (cls === 'onlyuse') b.hidden = true;  // slice 7 step 10b: hidden until the count, next to other items too
-      b.addEventListener('click', () => { box.open = false; fn(); });
+      b.addEventListener('click', () => {
+        fn(row); box.open = false;
+        for (const i of row.querySelectorAll('input')) applyTyped(i);  // the item leaves the field (Reset has cleared it)
+      });
       box.querySelector('.menu').appendChild(b);
       // A menu holding only "Only this use…" stays hidden until the place count shows the view is used more than once.
       box.classList.toggle('onlyuse', [...box.querySelectorAll('.menu button')].every(x => x.classList.contains('onlyuse')));
@@ -478,6 +490,7 @@ function fieldRow(sel, f) {
   const row = el('div', 'field ctl-' + (f.control || 'text') + (f.readOnly ? ' ro' : ''));
   row.dataset.label = f.label; row.dataset.field = f.field;
   const label = humps(el('label', 'flabel'), f.label);
+  label.addEventListener('click', ev => ev.preventDefault());  // a label's click goes on to the button in it: the Δ, after a drag too
   row.appendChild(label);
   const menu = rowMenu(row);
   // Slice 7 step 7: Reset, a property row's Ask Claude…, the other places. Added once the control is in, so Tab reaches
@@ -510,9 +523,10 @@ function fieldRow(sel, f) {
       input.size = Math.max(4, g.text.length + 1); input.setAttribute('aria-label', `${f.label}, part ${i + 1}`);
       const gf = { ...f, field: g.field, rowField: f.field, old: g.text, label: f.label };
       input.addEventListener('keydown', ev => {
-        if (ev.key === 'Enter') { ev.preventDefault(); submit(sel, gf, input); }
+        if (ev.key === 'Enter') { ev.preventDefault(); input.send(); }
         if (ev.key === 'Escape') input.value = input.dataset.old;
       });
+      input.send = () => submit(sel, gf, input);
       box.appendChild(input);
     });
     row.appendChild(box);
@@ -528,9 +542,10 @@ function fieldRow(sel, f) {
   if (f.readOnly || f.control === 'tokens' || f.control === 'system') input.readOnly = true;
   if (input.readOnly) input.tabIndex = f.readOnly ? 0 : -1;
   input.addEventListener('keydown', ev => {
-    if (ev.key === 'Enter' && !input.readOnly) { ev.preventDefault(); submit(sel, f, input); }
+    if (ev.key === 'Enter' && !input.readOnly) { ev.preventDefault(); input.send(); }
     if (ev.key === 'Escape') input.value = input.dataset.old;
   });
+  input.send = () => submit(sel, f, input);
   row.appendChild(input);
   extras();
   if (f.liveKey) scrub(label, input, sel, f);
@@ -732,7 +747,7 @@ function propRow(sel, p, ui) {
 function editRow(sel, p, ui, side) {
   const f = Object.assign({}, p.edit, { label: p.edit.label || p.label, menuExtra: [] });
   if (!side) f.menuExtra.push([ui.ask, () => preparedRequest('row', sel, null, { prop: p.prop })]);
-  if (f.reset) f.menuExtra.push([ui.reset, () => resetRow(sel, { label: f.label, reset: f.reset })]);
+  if (f.reset) f.menuExtra.push([ui.reset, on => resetRow(sel, { label: f.label, reset: f.reset }, on)]);
   let row = null;
   for (const a of p.alts || []) f.menuExtra.push([a.label, a.ask
     ? () => preparedRequest('row', sel, null, { prop: p.prop, only: a.ask === 'only' })
@@ -763,7 +778,11 @@ function altRow(sel, row, a, ui) {
 }
 // "Reset to default" on a row the selection's line sets: the helper removes its modifier or argument (`-<prop>`), then the
 // rows draw again.
-async function resetRow(sel, p) {
+function resetRow(sel, p, row) {
+  for (const i of row.querySelectorAll('input')) if (typedIn(i)) i.value = i.dataset.old;  // Reset takes the place of what was typed
+  return track(moveRows(reset(sel, p)));
+}
+async function reset(sel, p) {
   let r;
   try {
     r = await api('/api/edit', { path: sel.path, line: sel.line, column: sel.column, key: sel.key, name: sel.name || null,
@@ -774,7 +793,7 @@ async function resetRow(sel, p) {
   if (text) addLine(text, r.ok ? 'ok' : 'bad');
   if (!r.ok || fieldsFor !== sel.key) return;
   reviewAt = 0;
-  await loadFields(sel);  // the row is unset now; drawn again, its result line put back as an insert's is
+  await readAgain(sel);  // the row is unset now; drawn again, its result line put back as an insert's is
   const again = [...$('fields').querySelectorAll('.field')].find(n => n.dataset.label === p.label);
   const res = again && again.querySelector(':scope > .result');
   if (res && text) { res.replaceChildren(icon('check')); res.appendChild(richText(el('span'), text)); res.className = 'result ok'; }
@@ -787,17 +806,34 @@ function humps(node, text) {
   parts.forEach((t, i) => { if (i) node.appendChild(document.createElement('wbr')); node.appendChild(document.createTextNode(t)); });
   return node;
 }
-let countingFor = null;
-async function loadFields(sel) {
-  const F = $('fields'); F.replaceChildren(); F.className = 'fields';
+let countingFor = null, fieldsRun = 0;
+// The same view, read again: its rows stay until the new ones are in hand, and a field being typed in keeps its text and its
+// focus. Until then no value is sent from the old rows (`rowsReading`).
+function readAgain(sel) {
+  const p = rowsReading = loadFields(sel, true), done = () => { if (rowsReading === p) rowsReading = null; };
+  p.then(done, () => { done(); if (fieldsFor === sel.key) fieldsFor = undefined; });  // the next look reads them again
+  return p;
+}
+async function loadFields(sel, again) {  // a newer read takes over from one still waiting
+  const at = written, F = $('fields'), run = ++fieldsRun, over = () => fieldsFor !== sel.key || run !== fieldsRun;
+  const clear = () => { withoutLeaving(() => F.replaceChildren()); F.className = 'fields'; };
+  if (!again) clear();
   if (!sel || !sel.path) { F.className = 'fields muted small'; F.textContent = sel ? 'This view has no source line I can edit.' : 'Nothing selected.'; return; }
   // Plan 5 step 14: the ancestors' keys, nearest first, let the helper follow a parameter up to its caller's argument.
   // Plan 6 step 7: `defer` brings the rows at once, a parameter row as "Still following…" until its follow comes back.
   const keys = ancestorKeys(sel).keys;
   const propsP = propsFor(sel);  // asked alongside, so the rows draw once, in their places
   const r = await api('/api/fields', { path: sel.path, line: sel.line, column: sel.column, key: sel.key, keys, defer: true });
-  if (fieldsFor !== sel.key) return;
-  if (!r.ok) { F.className = 'fields muted small'; F.textContent = r.error || 'No values to edit here.'; return; }
+  if (again) await propsP;
+  if (over()) return;
+  if (again && at !== written) return readAgain(sel);  // a write landed meanwhile: this answer is from before it
+  let keep = null;
+  if (again) { keep = focusOf(F); if (keep) keep.at = placeOf(keep.input); clear(); }
+  if (!r.ok) {
+    F.className = 'fields muted small'; F.textContent = r.error || 'No values to edit here.';
+    if (keep) restoreFocus(F, keep);  // no row to give the text back to: said
+    return;
+  }
   // Slice 8 step 4 (#21 §5, §6): what this view is part of is the Component tile, folded by default. Its folding line
   // ("{name} component · N places in code · M on screen") pins under the tab bar while the rows scroll, open or closed (H6);
   // opened, it lists the places (file:line), then the component rule and where it is defined.
@@ -827,14 +863,14 @@ async function loadFields(sel) {
   // Slice 8 step 5 (#18): the slow first answer. The rows the line sets show at once; the rest keep their place as quiet bars
   // (no words, never animated, aria-hidden) in tiles marked aria-busy, until the answer or the 4 s fallback to 0.7.1's rows.
   // A field that has focus by then keeps it, and what was typed in it.
-  let P = await Promise.race([propsP, new Promise(res => setTimeout(() => res(WAITING), 0))]), keep = null;
-  if (fieldsFor !== sel.key) return;
+  let P = await Promise.race([propsP, new Promise(res => setTimeout(() => res(WAITING), 0))]);
+  if (over()) return;
   if (P === WAITING) {
     drawWaiting(sel, F, r);
     P = await propsP;
-    if (fieldsFor !== sel.key) return;
+    if (over()) return;
     keep = focusOf(F);
-    for (const n of [...F.children]) if (n !== tile) n.remove();
+    withoutLeaving(() => { for (const n of [...F.children]) if (n !== tile) n.remove(); });
   }
   if (P && P.kind) setHeroKind(sel, P.kind);  // slice 8 step 4: the hero's glyph by the selection's own kind
   const editable = r.fields.filter(f => !f.readOnly || f.pending);
@@ -873,7 +909,7 @@ async function loadFields(sel) {
       if (mine.length || away.length) {
         // Today's row under the property's name when it is the property's one value ("Size", not "TypeStyle").
         const one = new Set(mine.map(f => f.label)).size === 1;
-        if (p.reset && mine.length) mine[0].menuExtra = [[P.ui.reset, () => resetRow(sel, p)]];  // slice 7 step 7 (7b)
+        if (p.reset && mine.length) mine[0].menuExtra = [[P.ui.reset, row => resetRow(sel, p, row)]];  // slice 7 step 7 (7b)
         for (const f of mine) put(p.group, one && !away.length ? Object.assign(f, { label: p.label }) : f);
         for (const s of away) groupBox(p.group).appendChild(editRow(sel, Object.assign({}, s, { prop: p.prop, label: s.edit.label }), P.ui, true));
         continue;
@@ -1027,17 +1063,19 @@ function barRow() {
   return b;
 }
 function focusOf(F) {
-  const a = document.activeElement;
-  if (!a || a.tagName !== 'INPUT' || !F.contains(a)) return null;
+  let a = document.activeElement;
+  if (!a || a.tagName !== 'INPUT' || !F.contains(a)) a = typed()[0];  // focus on its row's own ⋯ or choices
+  if (!a) return null;
   const row = a.closest('.field');
-  return { field: row && row.dataset.field, label: a.getAttribute('aria-label'), value: a.value, typed: a.value !== a.dataset.old,
+  return { input: a, field: row && row.dataset.field, label: a.getAttribute('aria-label'), value: a.value,
+    typed: typedIn(a),  // read-only: its value is on its way to the file already
     start: a.selectionStart, end: a.selectionEnd };
 }
 function restoreFocus(F, k) {
   // The row can come back under the property's name ("Size" for its typeStyle value): the same field, its label if it kept it.
   const same = [...F.querySelectorAll('.field input')].filter(i => i.closest('.field').dataset.field === k.field);
-  const input = same.find(i => i.getAttribute('aria-label') === k.label) || same[0];
-  if (!input) return;
+  const input = k.at ? atPlace(k.at) : same.find(i => i.getAttribute('aria-label') === k.label) || same[0];
+  if (!input) { if (k.typed) addLine(rowsChanged(k.value), 'bad'); return; }
   if (k.typed && !input.readOnly) input.value = k.value;
   input.focus();
   try { input.setSelectionRange(k.start, k.end); } catch (e) { /* not a text field */ }
@@ -1099,14 +1137,77 @@ async function nearestEditable(sel, F) {
   const w = el('div', 'walk'); w.appendChild(b); F.insertBefore(w, F.children[1] || null);
 }
 
-async function submit(sel, f, input) {
-  const stamp = performance.timeOrigin + performance.now();  // Return, for the clock (plan step 13)
+// Leaving a field applies what was typed in it, as Return does (spec §6). Focus also moves without the field being left: to
+// the row's own choices or ⋯ (each writes its own value, or none), to another window (the text stays, unwritten), and when
+// the rows are drawn again.
+const typedIn = i => !!i && !!i.send && !i.readOnly && i.value !== i.dataset.old && !(dragging && dragging.input === i);
+const typed = () => [...$('fields').querySelectorAll('input')].filter(typedIn);  // one at most: leaving a row sends its own
+function applyTyped(input) {
+  if (!typedIn(input)) return false;
+  // "Writing…" makes the row taller, and the click that left the field is still on its way down the page: the line waits
+  // until that click, or a double one, has landed where it was aimed. The field dims at once.
+  const row = input.closest('.field');
+  row.classList.add('just-left'); setTimeout(() => row.classList.remove('just-left'), 500);
+  input.send();
+  return true;
+}
+let drawingRows = false;
+function withoutLeaving(change) { drawingRows = true; try { change(); } finally { drawingRows = false; } }
+$('fields').addEventListener('focusout', ev => {
+  const from = ev.target, to = ev.relatedTarget, row = from.closest('.field');
+  if (drawingRows || !row || document.activeElement === from) return;  // still the active element: the window lost focus
+  if (to && (to.closest('.opts') || to.closest('.rowmenu')) && to.closest('.field') === row) return;
+  const left = from.tagName === 'INPUT' ? [from] : [...row.querySelectorAll('input')].filter(i => i !== to && i.closest('.field') === row);
+  left.forEach(applyTyped);
+});
+
+// A write that adds or takes away a modifier renumbers the view's other fields (`@2.padding.1` becomes `@3.padding.1`, and
+// the old id can name another value). So while one is on its way (`rowsMoving`), or the rows are being read again
+// (`rowsReading`), any other value waits, and goes to its own row among the new ones. That row is found by what it is, its id
+// without the number, its name and its value, and by its order among the rows that are the same in all three.
+let rowsMoving = null, rowsReading = null;
+const onItsWay = new Set();  // every write not answered and drawn yet
+function track(p) { onItsWay.add(p); const done = () => onItsWay.delete(p); p.then(done, done); return p; }
+async function allWritten() { while (onItsWay.size) await Promise.allSettled([...onItsWay]); }
+function moveRows(p) { rowsMoving = p; const done = () => { if (rowsMoving === p) rowsMoving = null; }; p.then(done, done); return p; }
+function sameRows(what) { return [...$('fields').querySelectorAll('input')].filter(i => i.closest('.field') && whatIs(i) === what); }
+function whatIs(i) {
+  return JSON.stringify([(i.closest('.field').dataset.field || '').replace(/@\d+/g, '@'), i.getAttribute('aria-label'), i.dataset.old]);
+}
+function placeOf(input) { const what = whatIs(input), all = sameRows(what); return { what, n: all.indexOf(input), of: all.length }; }
+function atPlace(at) {
+  const all = sameRows(at.what);
+  return at.n >= 0 && all.length === at.of ? all[at.n] : null;  // one more or one fewer: no telling which is which
+}
+const rowsChanged = value => `Didn't write: this view's rows changed before \`${value}\` was sent. Type it again.`;
+async function sendOnceRead(sel, input, value) {
+  const at = placeOf(input), row = input.closest('.field'), was = input.readOnly;
+  input.readOnly = true; row.classList.add('writing');
+  let read = true;  // the rows were read again, so their ids are today's
+  while (rowsMoving || rowsReading) read = (await Promise.allSettled([rowsMoving || rowsReading]))[0].status === 'fulfilled';
+  input.readOnly = was; row.classList.remove('writing'); input.value = input.dataset.old;
+  const now = read && fieldsFor === sel.key ? atPlace(at) : null;
+  if (!now || !now.send || now.closest('.field').classList.contains('writing')) { addLine(rowsChanged(value), 'bad'); return; }
+  now.value = value;
+  await now.send();
+}
+
+function submit(sel, f, input) { return track(send(sel, f, input)); }
+async function send(sel, f, input) {
+  const stamp = performance.timeOrigin + performance.now();  // Return, or leaving, for the clock (plan step 13)
   const value = input.value;
   if (value === input.dataset.old) { addLine(`Didn't write: ${f.label} is already ${value}`, 'bad'); return; }
   if (f.control === 'number' && isNaN(Number(value)) && !(f.shortcuts || []).some(s => s.value === value)
       && !(f.familyTokens || []).includes(value)) {  // as the helper's check (fields.allowed)
     addLine(`Didn't write: \`${value}\` isn't a number`, 'bad'); input.value = input.dataset.old; return;
   }
+  if (!input.isConnected) { addLine(rowsChanged(value), 'bad'); return; }  // a drag that outlived its row: the id may be another's now
+  if (rowsMoving || rowsReading) return sendOnceRead(sel, input, value);
+  const p = write(sel, f, input, value, stamp);
+  return f.insert || f.origin ? moveRows(p) : p;
+}
+let written = 0;
+async function write(sel, f, input, value, stamp) {
   // While one edit is written (about 2 s), the field takes no other: it says so, and it always unlocks again, even when the
   // call fails (a field that stayed locked ignored every later click and drag, step 15).
   const row = input.closest('.field');
@@ -1129,7 +1230,9 @@ async function submit(sel, f, input) {
   } finally {
     input.readOnly = !!f.readOnly || f.control === 'tokens' || f.control === 'system'; row.classList.remove('writing');
   }
-  if (r.ok) { input.dataset.old = r.new; f.old = r.new; } else input.value = input.dataset.old;
+  // The field shows what the file holds now, so a value the helper wrote another way isn't taken for typed text later.
+  if (r.ok) { input.dataset.old = r.new; f.old = r.new; written++; }
+  input.value = input.dataset.old;
   if (input.markOption) input.markOption();
   // The write's own line under its row (the helper's line when it sent one), and a Δ with the step it became.
   const res = row.querySelector(':scope > .result');
@@ -1137,6 +1240,8 @@ async function submit(sel, f, input) {
   if (res && text) {
     res.replaceChildren(icon(r.ok ? 'check' : 'x')); res.appendChild(richText(el('span'), text));
     res.className = 'result ' + (r.ok ? 'ok' : 'bad'); say(text);
+    // The row was drawn again, or another view was picked: its line went with it.
+    if (!row.isConnected) toast(text, r.ok ? 'ok' : 'bad');
   }
   if (r.ok) {
     const lab = row.querySelector(':scope > .flabel');
@@ -1150,8 +1255,9 @@ async function submit(sel, f, input) {
     // The write landed: the row takes the selection colour for a moment, the one authored motion on the page.
     row.classList.add('changed'); row.classList.remove('landed'); void row.offsetWidth; row.classList.add('landed');
     reviewAt = 0;
-    if ((f.insert || f.origin) && fieldsFor === sel.key) {  // slice 7 steps 7–8: drawn again from the files as they are now
-      await loadFields(sel);
+    // Slice 7 steps 7–8: drawn again from the files as they are now. So is a row drawn while this was being written.
+    if ((f.insert || f.origin || !row.isConnected) && fieldsFor === sel.key) {
+      await readAgain(sel);
       const again = [...$('fields').querySelectorAll('.field')].find(n => n.dataset.label === f.label);
       const res2 = again && again.querySelector(':scope > .result');
       if (res2 && text) { res2.replaceChildren(icon('check')); res2.appendChild(richText(el('span'), text)); res2.className = 'result ok'; }
@@ -1186,8 +1292,10 @@ function scrub(label, input, sel, f) {
     if (dragging && performance.now() - dragging.t0 > 60000) dragging = null;  // a drag that never ended can't block the next
     if (e.button !== 0 || dragging || busy(input) || e.target.closest('.delta')) return;
     e.preventDefault();
+    if (applyTyped(input)) return;  // a click on the name leaves the field; a drag would start from the value before it
+    typed().forEach(applyTyped);  // the press is kept from moving focus, so another field isn't told it was left
     const x0 = e.clientX, i0 = Math.max(0, toks.findIndex(t => t.value === f.old)), n0 = f.liveValue;
-    const d = dragging = { cur: null, queued: null, ended: false, t0: performance.now() };
+    const d = dragging = { input, cur: null, queued: null, ended: false, t0: performance.now() };
     try { label.setPointerCapture(e.pointerId); } catch (err) { /* the window-level listeners still end it */ }
     const pick = dx => toks.length ? toks[Math.max(0, Math.min(toks.length - 1, i0 + Math.round(dx / 14)))]
       : { value: String(Math.round(n0 + dx / 4)), num: Math.round(n0 + dx / 4) };
@@ -1760,8 +1868,9 @@ function drawUndo() {
 }
 async function undoLast(btn) {
   btn.disabled = true;
+  await allWritten();  // the last step is the one just typed, once it's in the file
   let r;
-  try { r = await api('/api/undo'); } catch (e) { r = { ok: false, error: "The helper didn't answer" }; }
+  try { r = await moveRows(api('/api/undo')); } catch (e) { r = { ok: false, error: "The helper didn't answer" }; }
   btn.disabled = false;
   addLine(r.ok ? r.line : r.error, r.ok ? 'ok' : 'bad');
   if (r.ok) {
@@ -1776,6 +1885,7 @@ bindFold($('activity'), 'writelog', false);  // slice 8 step 6 (#22 §7): the Wr
 // Slice 6 step 6: Done. The session's files ticked, the drift group unticked; nothing is committed before the click on Commit.
 // Claude makes the commit (the request goes to the pinned session, or Copy as for any request); the helper watches HEAD.
 async function openDone() {
+  await allWritten();
   let r;
   try { r = await api('/api/done'); } catch (e) { return; }
   const box = $('doneFiles'); box.textContent = '';
@@ -1922,7 +2032,8 @@ function drawAskSel() {
   if (g) { const box = el('span', 'gbox'); box.append(g); chip.replaceChildren(box, text); } else chip.replaceChildren(text);
 }
 function prepare(kind, text, rebuild) {
-  askKind = kind; const t = $('askText'); t.value = text; t.focus();
+  askKind = kind; const t = $('askText'); t.value = text;
+  if (!typed().length) t.focus();  // it can come late, while another field is being typed in
   askRebuild(rebuild);
   // Plan 6 step 8: a placeholder in the draft ("[write the new value here]") is selected, so typing replaces it.
   const ph = text.indexOf('[write ');
